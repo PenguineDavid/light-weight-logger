@@ -3,7 +3,7 @@
 Format-string driven terminal logging library for C++, C# and Java.
 
 > Licensed under the [GNU Lesser General Public License v2.1](LICENSE)
-> | Source: [github.com/PenguineDavid](https://github.com/PenguineDavid)
+> | Source: [github.com/PenguineDavid/light-weight-logger](https://github.com/PenguineDavid/light-weight-logger)
 
 ---
 
