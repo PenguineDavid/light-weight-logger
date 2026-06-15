@@ -77,12 +77,10 @@ private:
         std::cout << std::setfill('0') << std::setw(3) << ms.count();
     }
 
-    // NEW: Helper to extract the local system's active time zone name/abbreviation
     void print_current_timezone()
     {
         auto now = std::chrono::system_clock::now();
         auto in_time_t = std::chrono::system_clock::to_time_t(now);
-        // Note: Use "%z" instead of "%Z" if you prefer numeric offsets like +1000
         std::cout << std::put_time(std::localtime(&in_time_t), "%Z");
     }
 
@@ -92,117 +90,119 @@ private:
 
         switch (specifier)
         {
-            // === SEMANTIC COLOR FLAGS ===
-            case 'C':
-                if (auto it = format_colours.find(format_name); it != format_colours.end())
-                {
-                    std::cout << it->second;
-                }
-                (*i)++;
-                break;
-
-            case 'G':
-                std::cout << Colour::GREY;
-                (*i)++;
-                break;
-
-            case 'c':
-                std::cout << Colour::RESET;
-                (*i)++;
-                break;
-
-            // === DYNAMIC PADDING ===
-            case 'S':
-                if (format_name.length() < max_name_length)
-                {
-                    size_t padding_needed = max_name_length - format_name.length();
-                    std::cout << std::string(padding_needed, ' ');
-                }
-                (*i)++;
-                break;
-
-            // === METADATA FLAGS ===
-            case 'T':
-                print_current_time();
-                (*i)++;
-                break;
-
-            case 'D':
-                print_current_date();
-                (*i)++;
-                break;
-
-            case 'Z': // %Z: System Time Zone name or abbreviation
-                print_current_timezone();
-                (*i)++;
-                break;
-
-            case 'm':
-                if (*i + 2 < fmt.length() && fmt[*i + 2] == 's')
-                {
-                    print_current_milliseconds();
-                    (*i) += 2;
-                }
-                else
-                {
-                    std::cout << fmt[*i];
-                }
-                break;
-
-            case 't':
-                std::cout << std::this_thread::get_id();
-                (*i)++;
-                break;
-
-            case 'N':
-                std::cout << format_name;
-                (*i)++;
-                break;
-
-            case 'M':
-                std::cout << message;
-                (*i)++;
-                break;
-
-            case '%':
-                std::cout << '%';
-                (*i)++;
-                break;
-
-            case 'F': {
-                std::string file = location.file_name();
-                std::cout << (file.empty() ? "UnknownFile" : file);
-                (*i) += 2;
-                break;
-            }
-
-            case 'L':
+        // === SEMANTIC COLOR FLAGS ===
+        case 'C':
+            if (auto it = format_colours.find(format_name); it != format_colours.end())
             {
-                uint_least32_t line = location.line();
-
-                if (line == 0)
-                {
-                    std::cout << "unknown_line";
-                }
-                else
-                {
-                    std::cout << line;
-                }
-
-                (*i) += 2; // Fixed: Jump past both '%' and 'L'
-                break;
+                std::cout << it->second;
             }
+            (*i)++;
+            break;
 
-            case 'f': {
-                std::string func = location.function_name();
-                std::cout << (func.empty() ? "unknown_method" : func);
-                (*i) += 2;
-                break;
+        case 'G':
+            std::cout << Colour::GREY;
+            (*i)++;
+            break;
+
+        case 'c':
+            std::cout << Colour::RESET;
+            (*i)++;
+            break;
+
+        // === DYNAMIC PADDING ===
+        case 'S':
+            if (format_name.length() < max_name_length)
+            {
+                size_t padding_needed = max_name_length - format_name.length();
+                std::cout << std::string(padding_needed, ' ');
             }
+            (*i)++;
+            break;
 
-            default:
+        // === METADATA FLAGS ===
+        case 'T':
+            print_current_time();
+            (*i)++;
+            break;
+
+        case 'D':
+            print_current_date();
+            (*i)++;
+            break;
+
+        case 'Z':
+            print_current_timezone();
+            (*i)++;
+            break;
+
+        case 'm':
+            if (*i + 2 < fmt.length() && fmt[*i + 2] == 's')
+            {
+                print_current_milliseconds();
+                (*i) += 2; // Correct: %ms is 3 characters long
+            }
+            else
+            {
                 std::cout << fmt[*i];
-                break;
+            }
+            break;
+
+        case 't':
+            std::cout << std::this_thread::get_id();
+            (*i)++;
+            break;
+
+        case 'N':
+            std::cout << format_name;
+            (*i)++;
+            break;
+
+        case 'M':
+            std::cout << message;
+            (*i)++;
+            break;
+
+        case '%':
+            std::cout << '%';
+            (*i)++;
+            break;
+
+        case 'F':
+        {
+            std::string file = location.file_name();
+            std::cout << (file.empty() ? "UnknownFile" : file);
+            (*i)++; // Fixed: Only increment by 1; loop auto-increments the second step
+            break;
+        }
+
+        case 'L':
+        {
+            uint_least32_t line = location.line();
+
+            if (line == 0)
+            {
+                std::cout << "unknown_line";
+            }
+            else
+            {
+                std::cout << line;
+            }
+
+            (*i)++; // Fixed: Only increment by 1; loop auto-increments the second step
+            break;
+        }
+
+        case 'f':
+        {
+            std::string func = location.function_name();
+            std::cout << (func.empty() ? "unknown_method" : func);
+            (*i)++; // Fixed: Only increment by 1; loop auto-increments the second step
+            break;
+        }
+
+        default:
+            std::cout << fmt[*i];
+            break;
         }
     }
 
