@@ -428,5 +428,5 @@ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
 GNU Lesser General Public License for more details.
 
 You should have received a copy of the GNU Lesser General Public License
-along with this library. If not, see https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html#SEC1.
+along with this library. If not, see [https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html#SEC1](https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html#SEC1).
 ```
