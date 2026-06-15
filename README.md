@@ -110,7 +110,7 @@ The three format strings below are demonstrated in the example files. They are o
 %G%D %T.%ms %Z%c %C<%N>%c%S %M %G(%F:%L)%c
 ```
 
-<img width="462" height="38" alt="Screenshot 2026-06-15 193613" src="https://github.com/user-attachments/assets/4090411d-f2b1-401d-8835-db037c0294a7" />
+<img width="468" height="39" alt="Screenshot 2026-06-16 000859" src="https://github.com/user-attachments/assets/85e0da74-685a-4981-8630-b62369cfeaa6" />
 
 ---
 
