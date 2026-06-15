@@ -414,7 +414,6 @@ What LGPL v2.1 means in practice:
 - You must provide a way for end users to re-link your application against a modified version of the library
 - A copy of the licence text must accompany any distribution of the library
 
-```
 Copyright (C) 2026 David S
 
 This library is free software: you can redistribute it and/or modify
@@ -428,5 +427,5 @@ MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
 GNU Lesser General Public License for more details.
 
 You should have received a copy of the GNU Lesser General Public License
-along with this library. If not, see [https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html#SEC1](https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html#SEC1).
-```
+along with this library. If not, see https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html#SEC1.
+
