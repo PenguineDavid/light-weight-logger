@@ -17,177 +17,182 @@
 
 package include;
 
-import java.util.HashMap;
-import java.util.Map;
+import java.io.PrintWriter;
+import java.nio.file.Path;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 
 public class Logger {
-    // Private instance fields use camelCase
+    private enum TokenType {
+        LITERAL,          // Static text such as "[", "]", and " -> "
+        COLOUR,           // %C
+        GREY_COLOUR,      // %G
+        RESET_COLOUR,     // %c
+        PADDING,          // %S
+        TIME,             // %T
+        DATE,             // %D
+        TIMEZONE,         // %Z
+        MILLISECONDS,     // %ms
+        THREAD_ID,        // %t
+        LOG_LEVEL_NAME,   // %N
+        MESSAGE,          // %M
+        PERCENT_SIGN,     // %%
+        SOURCE_FILE,      // %F
+        SOURCE_LINE,      // %L
+        SOURCE_FUNCTION   // %f
+    }
+
+    // A compiled format token avoids reparsing the format on every log call.
+    private static final class LogToken {
+        private final TokenType type;
+        private final String value; // Literal token text; other tokens use an empty value.
+
+        private LogToken(TokenType type) {
+            this(type, "");
+        }
+
+        private LogToken(TokenType type, String value) {
+            this.type = type;
+            this.value = value;
+        }
+    }
+
+    private PrintWriter outputStream = new PrintWriter(System.out, true);
+    private final Object outputLock = new Object();
     private String timeFormat = "au";
-    private int maxNameLength = 0;
+    private final Map<String, List<LogToken>> formats = new HashMap<>(); // Compiled format tokens by name.
+    private final Map<String, String> formatColours = new HashMap<>();
+    private int maxNameLength;
 
-    // Static final constants use ALL_CAPS_WITH_UNDERSCORES
-    private static final Map<String, String> FORMATS = new HashMap<>();
-    private static final Map<String, CharSequence> FORMAT_COLOURS = new HashMap<>();
-
-    private void printCurrentTime() {
-        ZonedDateTime now = ZonedDateTime.now();
-        DateTimeFormatter formatter = DateTimeFormatter.ofPattern("HH:mm:ss");
-        System.out.print(now.format(formatter));
-    }
-
-    private void printCurrentDate() {
-        ZonedDateTime now = ZonedDateTime.now();
-        if ("au".equals(timeFormat)) {
-            DateTimeFormatter formatter = DateTimeFormatter.ofPattern("dd/MM/yyyy");
-            System.out.print(now.format(formatter));
-            return;
-        }
-        DateTimeFormatter formatter = DateTimeFormatter.ofPattern("MM/dd/yyyy");
-        System.out.print(now.format(formatter));
-    }
-
-    private void printCurrentMilliseconds() {
-        ZonedDateTime now = ZonedDateTime.now();
-        int ms = now.getNano() / 1_000_000;
-        System.out.printf("%03d", ms);
-    }
-
-    private void printCurrentTimezone() {
-        ZonedDateTime now = ZonedDateTime.now();
-        DateTimeFormatter formatter = DateTimeFormatter.ofPattern("z");
-        System.out.print(now.format(formatter));
-    }
-
-    // Fixed naming convention to camelCase: handleSpecifier
-    private int handleSpecifier(int i, String formatName, String message, String fmt, StackTraceElement callerFrame) {
-        char specifier = fmt.charAt(i + 1);
-
-        switch (specifier) {
-            // === SEMANTIC COLOUR FLAGS ===
-            case 'C':
-                if (FORMAT_COLOURS.containsKey(formatName)) {
-                    System.out.print(FORMAT_COLOURS.get(formatName));
-                }
-                return i + 2;
-
-            case 'G':
-                System.out.print(Colour.GREY);
-                return i + 2;
-
-            case 'c':
-                System.out.print(Colour.RESET);
-                return i + 2;
-
-            // === DYNAMIC PADDING ===
-            case 'S':
-                if (formatName.length() < maxNameLength) {
-                    int paddingNeeded = maxNameLength - formatName.length();
-                    System.out.print(" ".repeat(paddingNeeded));
-                }
-                return i + 2;
-
-            // === METADATA FLAGS ===
-            case 'T':
-                printCurrentTime();
-                return i + 2;
-
-            case 'D':
-                printCurrentDate();
-                return i + 2;
-
-            case 'Z':
-                printCurrentTimezone();
-                return i + 2;
-
-            case 'm':
-                if (i + 2 < fmt.length() && fmt.charAt(i + 2) == 's') {
-                    printCurrentMilliseconds();
-                    return i + 3;
-                } else {
-                    System.out.print(fmt.charAt(i));
-                    return i + 1;
-                }
-
-            case 't':
-                System.out.print(Thread.currentThread().threadId());
-                return i + 2;
-
-            case 'N':
-                System.out.print(formatName);
-                return i + 2;
-
-            case 'M':
-                System.out.print(message);
-                return i + 2;
-
-            case '%':
-                System.out.print('%');
-                return i + 2;
-
-            // === DYNAMIC SOURCE LOCATION RESOLUTION ===
-            case 'F':
-                System.out.print(callerFrame != null ? callerFrame.getFileName() : "UnknownFile.java");
-                return i + 2;
-
-            case 'L':
-                System.out.print(callerFrame != null ? callerFrame.getLineNumber() : "0");
-                return i + 2;
-
-            case 'f':
-                System.out.print(callerFrame != null ? callerFrame.getMethodName() : "unknownMethod");
-                return i + 2;
-
-            default:
-                System.out.print(fmt.charAt(i));
-                return i + 1;
-        }
-    }
-
-    // Fixed naming convention to camelCase: addFormat
-    public void addFormat(String name, String formatString, CharSequence levelColour) {
-        FORMATS.put(name, formatString);
-        FORMAT_COLOURS.put(name, levelColour);
-        maxNameLength = Math.max(maxNameLength, name.length());
-    }
-
-    // Overloaded implementation mapped to matching camelCase convention
     public void addFormat(String name, String formatString) {
         addFormat(name, formatString, Colour.WHITE);
     }
 
-    // Fixed naming convention to camelCase: changeDateFormat
-    public void changeDateFormat(String type) {
-        if ("au".equals(type) || "us".equals(type)) {
-            this.timeFormat = type; // Fixed the broken snake_case method fragment with direct assignment
+    public void addFormat(String name, String formatString, String levelColour) {
+        List<LogToken> compiledTokens = compileFormat(formatString);
+
+        synchronized (outputLock) {
+            formatColours.put(name, levelColour);
+            maxNameLength = Math.max(maxNameLength, name.length());
+            formats.put(name, compiledTokens);
         }
     }
 
-    // Single-pass string loop macro layout parser (camelCase)
-    public void log(String formatName, String message) {
-        if (!FORMATS.containsKey(formatName)) {
-            System.out.println("[UNREGISTERED] " + message);
-            return;
-        }
+    private static List<LogToken> compileFormat(String formatString) {
+        List<LogToken> compiledTokens = new ArrayList<>();
+        StringBuilder literalBuffer = new StringBuilder();
 
-        // WALKING THE STACK:
-        // index 0 is getStackTrace(), index 1 is this log() function.
-        // index 2 is the actual caller class/method that executed logger.log().
-        StackTraceElement[] stackTrace = Thread.currentThread().getStackTrace();
-        StackTraceElement callerFrame = (stackTrace.length > 2) ? stackTrace[2] : null;
+        // Parse each format once when it is registered, rather than on every log call.
+        for (int i = 0; i < formatString.length(); i++) {
+            if (formatString.charAt(i) != '%' || i + 1 >= formatString.length()) {
+                literalBuffer.append(formatString.charAt(i));
+                continue;
+            }
 
-        String fmt = FORMATS.get(formatName);
-        int i = 0;
-        while (i < fmt.length()) {
-            if (fmt.charAt(i) == '%' && i + 1 < fmt.length()) {
-                i = handleSpecifier(i, formatName, message, fmt, callerFrame);
-            } else {
-                System.out.print(fmt.charAt(i));
-                i++;
+            // Flush normal text collected before this format specifier.
+            flushLiteral(compiledTokens, literalBuffer);
+            char specifier = formatString.charAt(i + 1);
+            switch (specifier) {
+                case 'C' -> { compiledTokens.add(new LogToken(TokenType.COLOUR)); i++; }
+                case 'G' -> { compiledTokens.add(new LogToken(TokenType.GREY_COLOUR)); i++; }
+                case 'c' -> { compiledTokens.add(new LogToken(TokenType.RESET_COLOUR)); i++; }
+                case 'S' -> { compiledTokens.add(new LogToken(TokenType.PADDING)); i++; }
+                case 'T' -> { compiledTokens.add(new LogToken(TokenType.TIME)); i++; }
+                case 'D' -> { compiledTokens.add(new LogToken(TokenType.DATE)); i++; }
+                case 'Z' -> { compiledTokens.add(new LogToken(TokenType.TIMEZONE)); i++; }
+                case 't' -> { compiledTokens.add(new LogToken(TokenType.THREAD_ID)); i++; }
+                case 'N' -> { compiledTokens.add(new LogToken(TokenType.LOG_LEVEL_NAME)); i++; }
+                case 'M' -> { compiledTokens.add(new LogToken(TokenType.MESSAGE)); i++; }
+                case '%' -> { compiledTokens.add(new LogToken(TokenType.PERCENT_SIGN)); i++; }
+                case 'F' -> { compiledTokens.add(new LogToken(TokenType.SOURCE_FILE)); i++; }
+                case 'L' -> { compiledTokens.add(new LogToken(TokenType.SOURCE_LINE)); i++; }
+                case 'f' -> { compiledTokens.add(new LogToken(TokenType.SOURCE_FUNCTION)); i++; }
+                case 'm' -> {
+                    if (i + 2 < formatString.length() && formatString.charAt(i + 2) == 's') {
+                        compiledTokens.add(new LogToken(TokenType.MILLISECONDS));
+                        i += 2;
+                    } else {
+                        literalBuffer.append('%');
+                    }
+                }
+                default -> literalBuffer.append('%');
             }
         }
 
-        System.out.print(Colour.RESET + "\n");
+        // Flush any normal text left at the end of the format.
+        flushLiteral(compiledTokens, literalBuffer);
+        return compiledTokens;
+    }
+
+    private static void flushLiteral(List<LogToken> tokens, StringBuilder literalBuffer) {
+        if (literalBuffer.length() > 0) {
+            tokens.add(new LogToken(TokenType.LITERAL, literalBuffer.toString()));
+            literalBuffer.setLength(0);
+        }
+    }
+
+    public void setOutputStream(PrintWriter stream) {
+        if (stream == null) {
+            throw new IllegalArgumentException("Output stream cannot be null.");
+        }
+        synchronized (outputLock) {
+            outputStream = stream;
+        }
+    }
+
+    public void changeDateFormat(String format) {
+        if (format.equals("au") || format.equals("us")) {
+            synchronized (outputLock) {
+                timeFormat = format;
+            }
+        }
+    }
+
+    public void log(String formatName, String message) {
+        // Keep one complete log entry together when several threads share the logger.
+        synchronized (outputLock) {
+            List<LogToken> tokens = formats.get(formatName);
+            if (tokens == null) {
+                outputStream.println("[UNREGISTERED] " + message);
+                return;
+            }
+
+            ZonedDateTime now = ZonedDateTime.now();
+            // Find the caller frame to provide %F, %L, and %f metadata.
+            StackWalker.StackFrame source = StackWalker.getInstance().walk(frames -> frames
+                    .filter(frame -> !frame.getClassName().equals(Logger.class.getName()))
+                    .findFirst()
+                    .orElse(null));
+
+            for (LogToken token : tokens) {
+                switch (token.type) {
+                    case LITERAL -> outputStream.print(token.value);
+                    case COLOUR -> outputStream.print(formatColours.getOrDefault(formatName, Colour.WHITE));
+                    case GREY_COLOUR -> outputStream.print(Colour.GREY);
+                    case RESET_COLOUR -> outputStream.print(Colour.RESET);
+                    case PADDING -> outputStream.print(" ".repeat(Math.max(0, maxNameLength - formatName.length())));
+                    case TIME -> outputStream.print(now.format(DateTimeFormatter.ofPattern("HH:mm:ss")));
+                    case DATE -> outputStream.print(now.format(DateTimeFormatter.ofPattern(
+                            timeFormat.equals("au") ? "dd/MM/yyyy" : "MM/dd/yyyy")));
+                    case TIMEZONE -> outputStream.print(now.format(DateTimeFormatter.ofPattern("z", Locale.ROOT)));
+                    case MILLISECONDS -> outputStream.print(now.format(DateTimeFormatter.ofPattern("SSS")));
+                    case THREAD_ID -> outputStream.print(Thread.currentThread().threadId());
+                    case LOG_LEVEL_NAME -> outputStream.print(formatName);
+                    case MESSAGE -> outputStream.print(message);
+                    case PERCENT_SIGN -> outputStream.print('%');
+                    // fine ternary operators I just want to stop typing now
+                    case SOURCE_FILE -> outputStream.print(source == null ? "UnknownFile" : Path.of(source.getFileName()).getFileName());
+                    case SOURCE_LINE -> outputStream.print(source == null ? "unknown_line" : source.getLineNumber());
+                    case SOURCE_FUNCTION -> outputStream.print(source == null ? "unknown_method" : source.getMethodName());
+                }
+            }
+            outputStream.println(Colour.RESET);
+            outputStream.flush();
+        }
     }
 }

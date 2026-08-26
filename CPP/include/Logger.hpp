@@ -21,230 +21,346 @@
 #include <string>
 #include <unordered_map>
 #include <chrono>
+#include <ctime>
 #include <iomanip>
+#include <vector>
+#include <mutex>
 #include <source_location>
 #include <string_view>
 #include <thread>
 #include <algorithm>
+#include <utility>
 
 namespace Colour
 {
-    constexpr std::string_view RESET = "\033[0m";
-    constexpr std::string_view BLACK = "\033[30m";
-    constexpr std::string_view RED = "\033[31m";
-    constexpr std::string_view GREEN = "\033[32m";
-    constexpr std::string_view YELLOW = "\033[33m";
-    constexpr std::string_view BLUE = "\033[34m";
+    constexpr std::string_view RESET   = "\033[0m";
+    constexpr std::string_view BLACK   = "\033[30m";
+    constexpr std::string_view RED     = "\033[31m";
+    constexpr std::string_view GREEN   = "\033[32m";
+    constexpr std::string_view YELLOW  = "\033[33m";
+    constexpr std::string_view BLUE    = "\033[34m";
     constexpr std::string_view MAGENTA = "\033[35m";
-    constexpr std::string_view CYAN = "\033[36m";
-    constexpr std::string_view WHITE = "\033[37m";
-    constexpr std::string_view GREY = "\033[90m";
+    constexpr std::string_view CYAN    = "\033[36m";
+    constexpr std::string_view WHITE   = "\033[37m";
+    constexpr std::string_view GREY    = "\033[90m";
 }
 
 class Logger
 {
 private:
-    std::string time_format = "au";
-    std::unordered_map<std::string, std::string> formats;
-    std::unordered_map<std::string, std::string_view> format_colours;
-    size_t max_name_length = 0;
+    enum class TokenType 
+    {
+        Literal,          // Static characters like "[", "]", " -> "
+        Colour,           // %C
+        GreyColour,       // %G
+        ResetColour,      // %c
+        Padding,          // %S
+        Time,             // %T
+        Date,             // %D
+        Timezone,         // %Z
+        Milliseconds,     // %ms
+        ThreadId,         // %t
+        LogLevelName,     // %N
+        Message,          // %M
+        PercentSign,      // %%
+        SourceFile,       // %F
+        SourceLine,       // %L
+        SourceFunction    // %f
+    };
+    
+    struct LogToken 
+    {
+        TokenType type;
+        std::string value; // Stores the actual text if type is 'Literal'
 
+        LogToken(TokenType token_type, std::string token_value = {})
+            : type(token_type), value(std::move(token_value)) {}
+    };
+
+    std::ostream* output_stream = &std::cout; // default to cout
+    mutable std::mutex output_mutex;          // guards the entire log() call
+
+    std::string time_format = "au"; // au: DD/MM/YYYY us: YYYY/MM/DD
+
+    std::unordered_map<std::string, std::vector<LogToken>> formats;   // unordered_map holding the log tokens for a given format(key)
+    std::unordered_map<std::string, std::string_view> format_colours; // unordered_map associating a format(key) with a log colour
+    
+    size_t max_name_length = 0; // variable to handle column alignment
+
+    // ==============
+    // Helper methods
+    // ==============
+    
+    // method to print the current system time with chrono for %T
     void print_current_time()
     {
         auto now = std::chrono::system_clock::now();
         auto in_time_t = std::chrono::system_clock::to_time_t(now);
-        std::cout << std::put_time(std::localtime(&in_time_t), "%X"); // HH:MM:SS
+        struct tm tm_buf;  // local buffer on the stack -> thread-safe!
+        
+        #ifdef _WIN32
+        localtime_s(&tm_buf, &in_time_t);
+        #else
+        localtime_r(&in_time_t, &tm_buf);
+        #endif
+        
+        (*output_stream) << std::put_time(&tm_buf, "%X");
     }
 
+    // method to print the local date that also formats based on the time_format
     void print_current_date()
     {
         auto now = std::chrono::system_clock::now();
         auto in_time_t = std::chrono::system_clock::to_time_t(now);
+        struct tm tm_buf;
+
+        #ifdef _WIN32
+        localtime_s(&tm_buf, &in_time_t);
+        #else
+        localtime_r(&in_time_t, &tm_buf);
+        #endif
 
         if (time_format == "au")
         {
-            std::cout << std::put_time(std::localtime(&in_time_t), "%d/%m/%Y"); // DD/MM/YYYY
+            (*output_stream) << std::put_time(&tm_buf, "%d/%m/%Y");
             return;
         }
-        std::cout << std::put_time(std::localtime(&in_time_t), "%m/%d/%Y"); // YYYY/MM/DD
+        (*output_stream) << std::put_time(&tm_buf, "%m/%d/%Y");
     }
 
+    // print milliseconds used for %ms
     void print_current_milliseconds()
     {
         auto now = std::chrono::system_clock::now();
         auto duration = now.time_since_epoch();
         auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(duration) % 1000;
-        std::cout << std::setfill('0') << std::setw(3) << ms.count();
+        (*output_stream) << std::setfill('0') << std::setw(3) << ms.count();
     }
 
+    // print local time zone for %Z
     void print_current_timezone()
     {
         auto now = std::chrono::system_clock::now();
         auto in_time_t = std::chrono::system_clock::to_time_t(now);
-        std::cout << std::put_time(std::localtime(&in_time_t), "%Z");
-    }
+        struct tm tm_buf;
 
-    void handle_specifier(size_t *i, const std::string &format_name, const std::string &message, const std::source_location &location, const std::string &fmt)
-    {
-        char specifier = fmt[*i + 1];
+        #ifdef _WIN32
+        localtime_s(&tm_buf, &in_time_t);
+        #else
+        localtime_r(&in_time_t, &tm_buf);
+        #endif
 
-        switch (specifier)
-        {
-        // === SEMANTIC COLOR FLAGS ===
-        case 'C':
-            if (auto it = format_colours.find(format_name); it != format_colours.end())
-            {
-                std::cout << it->second;
-            }
-            (*i)++;
-            break;
-
-        case 'G':
-            std::cout << Colour::GREY;
-            (*i)++;
-            break;
-
-        case 'c':
-            std::cout << Colour::RESET;
-            (*i)++;
-            break;
-
-        // === DYNAMIC PADDING ===
-        case 'S':
-            if (format_name.length() < max_name_length)
-            {
-                size_t padding_needed = max_name_length - format_name.length();
-                std::cout << std::string(padding_needed, ' ');
-            }
-            (*i)++;
-            break;
-
-        // === METADATA FLAGS ===
-        case 'T':
-            print_current_time();
-            (*i)++;
-            break;
-
-        case 'D':
-            print_current_date();
-            (*i)++;
-            break;
-
-        case 'Z':
-            print_current_timezone();
-            (*i)++;
-            break;
-
-        case 'm':
-            if (*i + 2 < fmt.length() && fmt[*i + 2] == 's')
-            {
-                print_current_milliseconds();
-                (*i) += 2; // Correct: %ms is 3 characters long
-            }
-            else
-            {
-                std::cout << fmt[*i];
-            }
-            break;
-
-        case 't':
-            std::cout << std::this_thread::get_id();
-            (*i)++;
-            break;
-
-        case 'N':
-            std::cout << format_name;
-            (*i)++;
-            break;
-
-        case 'M':
-            std::cout << message;
-            (*i)++;
-            break;
-
-        case '%':
-            std::cout << '%';
-            (*i)++;
-            break;
-
-        case 'F':
-        {
-            std::string file = location.file_name();
-            std::cout << (file.empty() ? "UnknownFile" : file);
-            (*i)++; // Fixed: Only increment by 1; loop auto-increments the second step
-            break;
-        }
-
-        case 'L':
-        {
-            uint_least32_t line = location.line();
-
-            if (line == 0)
-            {
-                std::cout << "unknown_line";
-            }
-            else
-            {
-                std::cout << line;
-            }
-
-            (*i)++; // Fixed: Only increment by 1; loop auto-increments the second step
-            break;
-        }
-
-        case 'f':
-        {
-            std::string func = location.function_name();
-            std::cout << (func.empty() ? "unknown_method" : func);
-            (*i)++; // Fixed: Only increment by 1; loop auto-increments the second step
-            break;
-        }
-
-        default:
-            std::cout << fmt[*i];
-            break;
-        }
+        (*output_stream) << std::put_time(&tm_buf, "%Z");
     }
 
 public:
+    // add_format steps through the format string and builds the tokens 
     void add_format(const std::string &name, const std::string &format_string, std::string_view level_colour = Colour::WHITE)
     {
-        formats[name] = format_string;
+        std::vector<LogToken> compiled_tokens;
+        std::string literal_buffer = "";
+
+        for (size_t i = 0; i < format_string.length(); ++i)
+        {
+            if (format_string[i] == '%' && i + 1 < format_string.length())
+            {
+                // Before handling the specifier, flush out any accumulated static text
+                if (!literal_buffer.empty()) 
+                {
+                    compiled_tokens.push_back({TokenType::Literal, literal_buffer});
+                    literal_buffer.clear();
+                }
+
+                char specifier = format_string[i + 1];
+                switch (specifier)
+                {
+                    case 'C': compiled_tokens.push_back({TokenType::Colour}); i++; break;
+                    case 'G': compiled_tokens.push_back({TokenType::GreyColour}); i++; break;
+                    case 'c': compiled_tokens.push_back({TokenType::ResetColour}); i++; break;
+                    case 'S': compiled_tokens.push_back({TokenType::Padding}); i++; break;
+                    case 'T': compiled_tokens.push_back({TokenType::Time}); i++; break;
+                    case 'D': compiled_tokens.push_back({TokenType::Date}); i++; break;
+                    case 'Z': compiled_tokens.push_back({TokenType::Timezone}); i++; break;
+                    case 't': compiled_tokens.push_back({TokenType::ThreadId}); i++; break;
+                    case 'N': compiled_tokens.push_back({TokenType::LogLevelName}); i++; break;
+                    case 'M': compiled_tokens.push_back({TokenType::Message}); i++; break;
+                    case '%': compiled_tokens.push_back({TokenType::PercentSign}); i++; break;
+                    case 'F': compiled_tokens.push_back({TokenType::SourceFile}); i++; break;
+                    case 'L': compiled_tokens.push_back({TokenType::SourceLine}); i++; break;
+                    case 'f': compiled_tokens.push_back({TokenType::SourceFunction}); i++; break;
+                    case 'm':
+                        if (i + 2 < format_string.length() && format_string[i + 2] == 's') 
+                        {
+                            compiled_tokens.push_back({TokenType::Milliseconds});
+                            i += 2; // Skip 'm' and 's'
+                        } 
+                        else 
+                        {
+                            literal_buffer += '%'; // Treat a lone %m as literal text
+                        }
+                        break;
+                    default:
+                        literal_buffer += format_string[i]; // Unknown specifier, keep raw
+                        break;
+                }
+            }
+            else
+            {
+                literal_buffer += format_string[i];
+            }
+        }
+
+        // Flush remaining literal characters
+        if (!literal_buffer.empty()) 
+        {
+            compiled_tokens.push_back({TokenType::Literal, literal_buffer});
+        }
+
+        std::lock_guard<std::mutex> lock(output_mutex);
         format_colours[name] = level_colour;
         max_name_length = std::max(max_name_length, name.length());
+        formats[name] = std::move(compiled_tokens);
     }
+
+    // public setter for the output steam 
+    void set_output_stream(std::ostream& stream) 
+    {
+        std::lock_guard<std::mutex> lock(output_mutex);
+        output_stream = &stream;
+    }
+
+    // quick public method to change private date format string
 
     void change_date_format(std::string type)
     {
         if (type == "au" || type == "us")
         {
+            std::lock_guard<std::mutex> lock(output_mutex);
             time_format = type;
         }
     }
 
     void log(const std::string &format_name, const std::string &message, const std::source_location location = std::source_location::current())
     {
+        // Lock the entire log operation, including shared state reads (thread-safe).
+        std::lock_guard<std::mutex> lock(output_mutex);
+
         auto it = formats.find(format_name);
         if (it == formats.end())
         {
-            std::cout << "[UNREGISTERED] " << message << "\n";
+            (*output_stream) << "[UNREGISTERED] " << message << "\n";
             return;
         }
 
-        const std::string &fmt = it->second;
+        const std::vector<LogToken> &tokens = it->second;
+        std::string_view level_colour = format_colours[format_name]; 
 
-        for (size_t i = 0; i < fmt.length(); ++i)
-        {
-            if (fmt[i] == '%' && i + 1 < fmt.length())
+        // log through all the tokens
+        for (const auto &token : tokens)
+        {   
+            // switch based on token type
+            switch (token.type)
             {
-                handle_specifier(&i, format_name, message, location, fmt);
-            }
-            else
-            {
-                std::cout << fmt[i];
+                case TokenType::Literal:
+                    (*output_stream) << token.value;
+                    break;
+
+                case TokenType::Colour:
+                    (*output_stream) << level_colour;
+                    break;
+
+                case TokenType::GreyColour:
+                    (*output_stream) << Colour::GREY;
+                    break;
+
+                case TokenType::ResetColour:
+                    (*output_stream) << Colour::RESET;
+                    break;
+
+                case TokenType::Padding:
+                    if (format_name.length() < max_name_length) 
+                    {
+                        (*output_stream) << std::string(max_name_length - format_name.length(), ' ');
+                    }
+                    break;
+
+                case TokenType::Time:
+                    print_current_time();
+                    break;
+
+                case TokenType::Date:
+                    print_current_date();
+                    break;
+
+                case TokenType::Timezone:
+                    print_current_timezone();
+                    break;
+
+                case TokenType::Milliseconds:
+                    print_current_milliseconds();
+                    break;
+
+                case TokenType::ThreadId:
+                    (*output_stream) << std::this_thread::get_id();
+                    break;
+
+                case TokenType::LogLevelName:
+                    (*output_stream) << format_name;
+                    break;
+
+                case TokenType::Message:
+                    (*output_stream) << message;
+                    break;
+
+                case TokenType::PercentSign:
+                    (*output_stream) << '%';
+                    break;
+
+                case TokenType::SourceFile: {
+                    const char* file = location.file_name();
+                    if (file == nullptr || file[0] == '\0') 
+                    {
+                        (*output_stream) << "UnknownFile";
+                    } 
+                    else 
+                    {
+                        (*output_stream) << file;
+                    }
+
+                    // yes ik I can use std::cout << ((file == nullptr || file[0] == '\0') ? "UnknownFile" : file); but no one can read that so
+                    break;
+                }
+
+                case TokenType::SourceLine:
+                    if (location.line() == 0) 
+                    {
+                        (*output_stream) << "unknown_line";
+                    }
+                    else 
+                    {
+                        (*output_stream) << location.line();
+                    }
+                    
+                    // can also probably use a ternary operator here but screw you
+                    break;
+
+                case TokenType::SourceFunction: {
+                    const char* func = location.function_name();
+                    if (func == nullptr || func[0] == '\0') 
+                    {
+                        (*output_stream) << "unknown_method";
+                    } 
+                    else 
+                    {
+                        (*output_stream) << func;
+                    }
+
+                    // yes ik I can do std::cout << ((func == nullptr || func[0] == '\0') ? "unknown_method" : func); but no one can read that so
+                    break;
+                }
             }
         }
 
-        std::cout << Colour::RESET << "\n";
+        (*output_stream) << Colour::RESET << "\n";
     }
 };

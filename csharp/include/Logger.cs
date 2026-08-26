@@ -12,33 +12,61 @@
  * GNU Lesser General Public License for more details.
  *
  * You should have received a copy of the GNU Lesser General Public License
- * along with this library.  If not, see <https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html#SEC1>.
+ * along with this library.  If not, see <https://gnu.org>.
  */
 
 using System;
+using System.IO;
+using System.Runtime.CompilerServices;
 using System.Collections.Generic;
-using System.Diagnostics; // Required for StackFrame and StackTrace
-using System.Threading;   // Required for Thread mapping
+using System.Diagnostics;
+using System.Threading;
+using System.Linq; // Required for timezone character filtering
 
 namespace include
 {
     public class Logger
     {
-        // C# Naming: Private fields start with an underscore
+        private enum TokenType
+        {
+            Literal,          // Static characters like "[", "]", " -> "
+            Colour,           // %C
+            GreyColour,       // %G
+            ResetColour,      // %c
+            Padding,          // %S
+            Time,             // %T
+            Date,             // %D
+            Timezone,         // %Z
+            Milliseconds,     // %ms
+            ThreadId,         // %t
+            LogLevelName,     // %N
+            Message,          // %M
+            PercentSign,      // %%
+            SourceFile,       // %F
+            SourceLine,       // %L
+            SourceFunction    // %f
+        }
+        
+        private record LogToken(TokenType Type, string Value = ""); // Value used for literal tokens to store the actual text
+
+        private TextWriter _outputStream = Console.Out;
+        private readonly object _outputLock = new();
+
         private string _timeFormat = "au";
+
+        private readonly Dictionary<string, List<LogToken>> Formats = new(); // Dictionary holding the log tokens for a format(key)
+        private readonly Dictionary<string, string> FormatColours = new();
+
         private int _maxNameLength = 0;
 
-        // C# Naming: Constants/Statics use PascalCase. 'Map' becomes 'Dictionary'.
-        private static readonly Dictionary<string, string> Formats = new();
-
-        // Note: ReadOnlySpan<char> cannot be used inside collections on the heap.
-        // We use string here, which works perfectly with our original Colour class constants.
-        private static readonly Dictionary<string, string> FormatColours = new();
+        // ==============
+        // Helper methods
+        // ==============
 
         private void PrintCurrentTime()
         {
             DateTimeOffset now = DateTimeOffset.Now;
-            Console.Write(now.ToString("HH:mm:ss"));
+            _outputStream.Write(now.ToString("HH:mm:ss"));
         }
 
         private void PrintCurrentDate()
@@ -46,169 +74,259 @@ namespace include
             DateTimeOffset now = DateTimeOffset.Now;
             if (_timeFormat == "au")
             {
-                Console.Write(now.ToString("dd/MM/yyyy"));
-                return;
+                _outputStream.Write(now.ToString("dd/MM/yyyy"));
             }
-            Console.Write(now.ToString("MM/dd/yyyy"));
+            else
+            {
+                _outputStream.Write(now.ToString("MM/dd/yyyy"));
+            }
         }
 
         private void PrintCurrentMilliseconds()
         {
             DateTimeOffset now = DateTimeOffset.Now;
-            Console.Write($"{now.Millisecond:D3}");
+            _outputStream.Write(now.ToString("fff")); // Gives exactly 3 digits of ms padding
         }
 
-        private static void PrintCurrentTimezone()
+        private void PrintCurrentTimezone()
         {
-            TimeZoneInfo localZone = TimeZoneInfo.Local;
-            string tzName = localZone.IsDaylightSavingTime(DateTime.Now)
-                ? localZone.DaylightName
-                : localZone.StandardName;
-
-            Console.Write(tzName);
-        }
-
-        // C# Reference Types: StackFrame replaces Java's StackTraceElement
-        private int HandleSpecifier(ref int i, string formatName, string message, string fmt, StackFrame? callerFrame)
-        {
-            char specifier = fmt[i + 1];
-
-            switch (specifier)
+            var tz = TimeZoneInfo.Local;
+            
+            if (OperatingSystem.IsWindows())
             {
-                // === SEMANTIC COLOUR FLAGS ===
-                case 'C':
-                    if (FormatColours.TryGetValue(formatName, out string? colour)) // Marked string? as nullable
-                    {
-                        Console.Write(colour);
-                    }
-                    return i + 2;
+                // On Windows, extract the capitals from the long name
+                string name = "";
+                if (tz.IsDaylightSavingTime(DateTime.Now))
+                {
+                    name = tz.DaylightName;
+                }
+                else
+                {
+                    name = tz.StandardName;
+                }
 
-                case 'G':
-                    Console.Write(Colour.GREY);
-                    return i + 2;
-
-                case 'c':
-                    Console.Write(Colour.RESET);
-                    return i + 2;
-
-                // === DYNAMIC PADDING ===
-                case 'S':
-                    if (formatName.Length < _maxNameLength)
-                    {
-                        int paddingNeeded = _maxNameLength - formatName.Length;
-                        Console.Write(new string(' ', paddingNeeded));
-                    }
-                    return i + 2;
-
-                // === METADATA FLAGS ===
-                case 'T':
-                    PrintCurrentTime();
-                    return i + 2;
-
-                case 'D':
-                    PrintCurrentDate();
-                    return i + 2;
-
-                case 'Z':
-                    PrintCurrentTimezone();
-                    return i + 2;
-
-                case 'm':
-                    if (i + 2 < fmt.Length && fmt[i + 2] == 's')
-                    {
-                        PrintCurrentMilliseconds();
-                        return i + 3;
-                    }
-                    else
-                    {
-                        Console.Write(fmt[i]);
-                        return i + 1;
-                    }
-
-                case 't':
-                    Console.Write(Thread.CurrentThread.ManagedThreadId);
-                    return i + 2;
-
-                case 'N':
-                    Console.Write(formatName);
-                    return i + 2;
-
-                case 'M':
-                    Console.Write(message);
-                    return i + 2;
-
-                case '%':
-                    Console.Write('%');
-                    return i + 2;
-
-                // === DYNAMIC SOURCE LOCATION RESOLUTION ===
-                case 'F':
-                    Console.Write(callerFrame?.GetFileName() ?? "UnknownFile.cs");
-                    return i + 2;
-
-                case 'L':
-                    Console.Write(callerFrame?.GetFileLineNumber().ToString() ?? "0");
-                    return i + 2;
-
-                case 'f':
-                    Console.Write(callerFrame?.GetMethod()?.Name ?? "unknownMethod");
-                    return i + 2;
-
-                default:
-                    Console.Write(fmt[i]);
-                    return i + 1;
+                string abbreviation = new string(name.Where(char.IsUpper).ToArray());
+                _outputStream.Write(abbreviation);
+            }
+            else
+            {
+                // On Linux, it naturally outputs the clean abbreviation directly
+                _outputStream.Write(tz.StandardName);
             }
         }
 
-        public void AddFormat(string name, string formatString, string levelColour)
+        // =======================
+        // public logger functions
+        // =======================
+
+        public void AddFormat(string name, string formatString, string levelColour = Colour.WHITE)
         {
-            Formats[name] = formatString; // Clean assignment syntax instead of .put()
             FormatColours[name] = levelColour;
             _maxNameLength = Math.Max(_maxNameLength, name.Length);
+
+            var compiledTokens = new List<LogToken>();
+            var literalBuffer = "";
+
+            // Step through the format string character by character (ONCE at config time)
+            for (int i = 0; i < formatString.Length; i++)
+            {
+                if (formatString[i] == '%' && i + 1 < formatString.Length)
+                {
+                    // Flush any normal text we collected up to this point
+                    if (!string.IsNullOrEmpty(literalBuffer))
+                    {
+                        compiledTokens.Add(new LogToken(TokenType.Literal, literalBuffer));
+                        literalBuffer = "";
+                    }
+
+                    char specifier = formatString[i + 1];
+                    switch (specifier)
+                    {
+                        case 'C': compiledTokens.Add(new LogToken(TokenType.Colour)); i++; break;
+                        case 'G': compiledTokens.Add(new LogToken(TokenType.GreyColour)); i++; break;
+                        case 'c': compiledTokens.Add(new LogToken(TokenType.ResetColour)); i++; break;
+                        case 'S': compiledTokens.Add(new LogToken(TokenType.Padding)); i++; break;
+                        case 'T': compiledTokens.Add(new LogToken(TokenType.Time)); i++; break;
+                        case 'D': compiledTokens.Add(new LogToken(TokenType.Date)); i++; break;
+                        case 'Z': compiledTokens.Add(new LogToken(TokenType.Timezone)); i++; break;
+                        case 't': compiledTokens.Add(new LogToken(TokenType.ThreadId)); i++; break;
+                        case 'N': compiledTokens.Add(new LogToken(TokenType.LogLevelName)); i++; break;
+                        case 'M': compiledTokens.Add(new LogToken(TokenType.Message)); i++; break;
+                        case '%': compiledTokens.Add(new LogToken(TokenType.PercentSign)); i++; break;
+                        case 'F': compiledTokens.Add(new LogToken(TokenType.SourceFile)); i++; break;
+                        case 'L': compiledTokens.Add(new LogToken(TokenType.SourceLine)); i++; break;
+                        case 'f': compiledTokens.Add(new LogToken(TokenType.SourceFunction)); i++; break;
+                        case 'm':
+                            if (i + 2 < formatString.Length && formatString[i + 2] == 's')
+                            {
+                                compiledTokens.Add(new LogToken(TokenType.Milliseconds));
+                                i += 2; // Keep this one to jump past 'm' and 's'
+                            }
+                            else
+                            {
+                                literalBuffer += '%';
+                            }
+                            break;
+                        default:
+                            literalBuffer += formatString[i];
+                            break;
+                    }
+                }
+                else
+                {
+                    literalBuffer += formatString[i];
+                }
+            }
+
+            // Don't forget to flush out any text hanging around at the very end
+            if (!string.IsNullOrEmpty(literalBuffer))
+            {
+                compiledTokens.Add(new LogToken(TokenType.Literal, literalBuffer));
+            }
+
+            // Now store the high-speed tokens into your map instead of the raw string
+            Formats[name] = compiledTokens;
         }
 
-        // FIX: Removed 'static' here so an instance method calls an instance method correctly
-        public void AddFormat(string name, string formatString)
+        public void SetOutputStream(TextWriter stream)
         {
-            AddFormat(name, formatString, Colour.WHITE);
+            if (stream == null)
+            {
+                throw new ArgumentNullException(nameof(stream), "Output stream cannot be null.");
+            }
+            
+            _outputStream = stream;
         }
 
         public void ChangeDateFormat(string format)
         {
             if (format == "au" || format == "us")
             {
-                _timeFormat = format; // Cleaned broken code fragment logic
+                _timeFormat = format; 
             }
         }
 
         // Single-pass string loop macro layout parser
-        public void Log(string formatName, string message)
+        public void Log(string formatName, string message, 
+            [CallerFilePath] string filePath = "", 
+            [CallerLineNumber] int lineNumber = 0, 
+            [CallerMemberName] string memberName = "")
         {
-            if (!Formats.TryGetValue(formatName, out string? fmt)) // Marked string? as nullable
+            // Thread-safe check to verify the format is registered
+            if (!Formats.TryGetValue(formatName, out var tokens))
             {
-                Console.WriteLine("[UNREGISTERED] " + message);
+                _outputStream.WriteLine($"[UNREGISTERED] {message}");
                 return;
             }
 
-            // WALKING THE STACK: Added ? to safely handle null frames
-            StackTrace stackTrace = new StackTrace(true);
-            StackFrame? callerFrame = stackTrace.FrameCount > 1 ? stackTrace.GetFrame(1) : null;
+            // Optimized single lookup for level colours
+            string levelColour = FormatColours.GetValueOrDefault(formatName, Colour.WHITE);
+            DateTimeOffset now = DateTimeOffset.Now;
 
-            int i = 0;
-            while (i < fmt.Length)
+            // Secure the output stream against thread interleaving
+            lock (_outputLock)
             {
-                if (fmt[i] == '%' && i + 1 < fmt.Length)
+                foreach (var token in tokens)
                 {
-                    i = HandleSpecifier(ref i, formatName, message, fmt, callerFrame);
-                }
-                else
-                {
-                    Console.Write(fmt[i]);
-                    i++;
-                }
-            }
+                    switch (token.Type)
+                    {
+                        case TokenType.Literal: 
+                            _outputStream.Write(token.Value); 
+                            break;
+                        case TokenType.Colour: 
+                            _outputStream.Write(levelColour); 
+                            break;
+                        case TokenType.GreyColour: 
+                            _outputStream.Write(Colour.GREY); 
+                            break;
+                        case TokenType.ResetColour: 
+                            _outputStream.Write(Colour.RESET); 
+                            break;
+                        case TokenType.Padding:
+                            if (formatName.Length < _maxNameLength)
+                            {
+                                _outputStream.Write(new string(' ', _maxNameLength - formatName.Length));
+                            }
+                            break;
+                        case TokenType.Time: 
+                            _outputStream.Write(now.ToString("HH:mm:ss"));
+                            break;
 
-            Console.Write(Colour.RESET + "\n");
+                        case TokenType.Date:
+                            if (_timeFormat == "au")
+                            {
+                                _outputStream.Write(now.ToString("dd/MM/yyyy"));
+                            }
+                            else
+                            {
+                                _outputStream.Write(now.ToString("MM/dd/yyyy"));
+                            }
+                            break;
+
+                        case TokenType.Timezone:
+                            PrintCurrentTimezone();
+                            break;
+                            
+                        case TokenType.Milliseconds:
+                            _outputStream.Write(now.ToString("fff"));
+                            break;
+                            
+                        case TokenType.ThreadId:
+                            _outputStream.Write(Environment.CurrentManagedThreadId);
+                            break;
+                            
+                        case TokenType.LogLevelName:
+                            _outputStream.Write(formatName);
+                            break;
+                            
+                        case TokenType.Message:
+                            _outputStream.Write(message);
+                            break;
+                            
+                        case TokenType.PercentSign:
+                            _outputStream.Write('%');
+                            break;
+                            
+                            // to anyone who is going to say I should use ternary operators I'm going to stop you there - NO
+                        case TokenType.SourceFile:
+                            if (string.IsNullOrEmpty(filePath))
+                            {
+                                _outputStream.Write("UnknownFile");
+                            }
+                            else
+                            {
+                                _outputStream.Write(Path.GetFileName(filePath));
+                            }
+                            break;
+                                
+                        case TokenType.SourceLine:
+                            if (lineNumber == 0)
+                            {
+                                _outputStream.Write("unknown_line");
+                            }
+                            else
+                            {
+                                _outputStream.Write(lineNumber.ToString());
+                            }
+                            break;
+
+                        case TokenType.SourceFunction:
+                            if (string.IsNullOrEmpty(memberName))
+                            {
+                                _outputStream.Write("unknown_method");
+                            }
+                            else
+                            {
+                                _outputStream.Write(memberName);
+                            }
+                            break;
+
+                    }
+                }
+
+                // Safe trailing stream reset and line termination
+                _outputStream.Write(Colour.RESET + "\n");
+            }
         }
     }
 }

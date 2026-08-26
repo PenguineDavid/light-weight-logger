@@ -18,15 +18,15 @@
 namespace include {
     public static class Colour
     {
-        public const string RESET = "\x1B[0m";
-        public const string BLACK = "\x1B[30m";
-        public const string RED = "\x1B[31m";
-        public const string GREEN = "\x1B[32m";
-        public const string YELLOW = "\x1B[33m";
-        public const string BLUE = "\x1B[34m";
+        public const string RESET   = "\x1B[0m";
+        public const string BLACK   = "\x1B[30m";
+        public const string RED     = "\x1B[31m";
+        public const string GREEN   = "\x1B[32m";
+        public const string YELLOW  = "\x1B[33m";
+        public const string BLUE    = "\x1B[34m";
         public const string MAGENTA = "\x1B[35m";
-        public const string CYAN = "\x1B[36m";
-        public const string WHITE = "\x1B[37m";
-        public const string GREY = "\x1B[90m";
+        public const string CYAN    = "\x1B[36m";
+        public const string WHITE   = "\x1B[37m";
+        public const string GREY    = "\x1B[90m";
     }
 }
