@@ -109,11 +109,19 @@ The three format strings below are demonstrated in the example files. They are o
 %C[%N]%c%S %G[%D %T %Z]%c -> %M
 ```
 
+<img width="387" height="38" alt="Screenshot 2026-06-15 193518" src="https://github.com/user-attachments/assets/996a6b31-6c6c-4399-942b-ef085458e773" />
+
+---
+
 ### Style 2: Clean Pipe Minimalist
 
 ```
 %C %N %c%S | %G%T %Z%c | %M
 ```
+
+<img width="356" height="37" alt="Screenshot 2026-06-15 193549" src="https://github.com/user-attachments/assets/5d18c676-fb53-4f63-b98b-2e92ed0a1166" />
+
+---
 
 ### Style 3: Cloud Engine (with source metadata)
 
@@ -121,7 +129,9 @@ The three format strings below are demonstrated in the example files. They are o
 %G%D %T.%ms %Z%c %C<%N>%c%S %M %G(%F:%L)%c
 ```
 
-### Building Your Own Format
+<img width="468" height="39" alt="Screenshot 2026-06-16 000859" src="https://github.com/user-attachments/assets/85e0da74-685a-4981-8630-b62369cfeaa6" />
+
+---
 
 ```
 // Compact -- just level and message, no timestamp
