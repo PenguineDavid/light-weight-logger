@@ -18,18 +18,22 @@
 #pragma once
 
 #include <iostream>
+#include <fstream>
 #include <string>
 #include <unordered_map>
-#include <chrono>
-#include <ctime>
-#include <iomanip>
 #include <vector>
 #include <mutex>
 #include <source_location>
 #include <string_view>
-#include <thread>
-#include <algorithm>
+#include <memory>
+#include <sstream>
+#include <functional>
+#include <type_traits>
 #include <utility>
+#include <cstddef>
+#include <ios>
+#include <ctime>
+#include <optional>
 
 namespace Colour
 {
@@ -45,322 +49,495 @@ namespace Colour
     constexpr std::string_view GREY    = "\033[90m";
 }
 
+class Logger;
+class context;
+
+// ============================================================
+// Internal context storage entry
+// ============================================================
+struct LoggerContextEntry
+{
+    std::string name;
+    std::function<std::string()> render; // returns the rendered value
+    std::size_t id = 0;                  // unique id for scoped removal
+    std::string colour;                  // empty = no colour override
+};
+
+// Helper trait used to decide whether a pointer should be lazily dereferenced.
+template<typename T, typename = void>
+struct logger_is_streamable : std::false_type {};
+
+template<typename T>
+struct logger_is_streamable<T, std::void_t<decltype(
+    std::declval<std::ostream&>() << std::declval<const T&>()
+)>> : std::true_type {};
+
+// ============================================================
+// RAII scoped context
+//
+//   auto ctx = logger.begin_context("INFO", "connection", id);
+//   // ... context active here ...
+//   // automatically removed when ctx leaves scope (or ctx.pop() is called)
+// ============================================================
+class context
+{
+private:
+    Logger* logger = nullptr;
+    std::string format_name;
+    std::string context_name;
+    std::size_t context_id = 0;
+    bool active = false;
+
+    friend class Logger;
+
+    context(Logger* logger_instance, std::string fmt, std::string name, std::size_t id);
+
+public:
+    context() = default;
+
+    ~context();
+
+    context(const context&) = delete;
+    context& operator=(const context&) = delete;
+
+    context(context&& other) noexcept;
+    context& operator=(context&& other) noexcept;
+
+    // Explicit early removal (idempotent).
+    void pop();
+};
+
+class loggertask
+{
+private:
+    struct TaskNode;
+
+    // Snapshot of a task context captured at log time.
+    struct ContextSnapshot
+    {
+        std::string name;
+        std::string value;
+        std::string colour;
+    };
+
+    struct TaskEntry
+    {
+        bool child = false;
+        std::string message;
+        std::shared_ptr<TaskNode> task;
+
+        // Snapshot of the task's context chain at log time.
+        std::vector<ContextSnapshot> contexts;
+    };
+
+    struct TaskNode
+    {
+        std::string format_name;
+        std::string message;
+        std::weak_ptr<TaskNode> parent;
+        std::vector<TaskEntry> entries;
+        size_t active_children = 0;
+        bool ended = false;
+        bool rendered = false;
+
+        // Task-local contexts (inherited by children at creation time).
+        std::vector<LoggerContextEntry> contexts;
+    };
+
+    Logger *logger = nullptr;
+    std::shared_ptr<TaskNode> node;
+
+    loggertask(Logger *logger_instance, std::shared_ptr<TaskNode> task_node);
+
+    static void render_entries(
+        const std::shared_ptr<TaskNode> &task_node,
+        std::string &output,
+        const std::string &prefix,
+        std::string_view colour,
+        bool colour_enabled
+    );
+
+    friend class Logger;
+
+public:
+    loggertask() = default;
+
+    ~loggertask();
+
+    loggertask(const loggertask &) = delete;
+
+    loggertask &operator=(const loggertask &) = delete;
+
+    loggertask(loggertask &&other) noexcept;
+
+    loggertask &operator=(loggertask &&other) noexcept;
+
+    void log(const std::string &message);
+
+    loggertask begin(const std::string &message);
+
+    // Attach a context to this task. Inherited by children created afterwards.
+    // `colour` is optional; when empty, no colour override is emitted.
+    // Defined at the bottom of this header (needs Logger to be complete).
+    template<typename T>
+    void add_context(const std::string &name, T &&value, std::string_view colour = {});
+
+    void end(
+        const std::source_location location = std::source_location::current()
+    );
+};
+
 class Logger
 {
 private:
-    enum class TokenType 
+    enum class TokenType
     {
-        Literal,          // Static characters like "[", "]", " -> "
-        Colour,           // %C
-        GreyColour,       // %G
-        ResetColour,      // %c
-        Padding,          // %S
-        Time,             // %T
-        Date,             // %D
-        Timezone,         // %Z
-        Milliseconds,     // %ms
-        ThreadId,         // %t
-        LogLevelName,     // %N
-        Message,          // %M
-        PercentSign,      // %%
-        SourceFile,       // %F
-        SourceLine,       // %L
-        SourceFunction    // %f
+        Literal,         // Static characters like "[", "]", " -> "
+        Colour,          // %C
+        GreyColour,      // %G
+        ResetColour,     // %c
+        Padding,         // %S
+        Time,            // %T
+        Date,            // %D
+        Timezone,        // %Z
+        Milliseconds,    // %ms
+        ThreadId,        // %t
+        LogLevelName,    // %N
+        Message,         // %M
+        PercentSign,     // %%
+        SourceFile,      // %F
+        SourceLine,      // %L
+        SourceFunction,  // %f
+        Contexts         // %con
     };
-    
-    struct LogToken 
+
+    struct LogToken
     {
         TokenType type;
-        std::string value; // Stores the actual text if type is 'Literal'
+        std::string value; // Literal text, or space flags for Contexts ("L"/"T")
 
         LogToken(TokenType token_type, std::string token_value = {})
-            : type(token_type), value(std::move(token_value)) {}
+            : type(token_type), value(std::move(token_value))
+        {
+        }
     };
 
     std::ostream* output_stream = &std::cout; // default to cout
-    mutable std::mutex output_mutex;          // guards the entire log() call
+    std::ofstream file_stream;                // owned file sink (empty unless set_file was called)
+    bool colour_enabled = true;               // suppress ANSI escapes (guarded by task_mutex)
+    mutable std::mutex output_mutex;          // guards stream writes
+    mutable std::mutex task_mutex;            // guards task tree / format tables / contexts
 
-    std::string time_format = "au"; // au: DD/MM/YYYY us: YYYY/MM/DD
+    std::string time_format = "au";           // au: DD/MM/YYYY us: MM/DD/YYYY
+    std::unordered_map<std::string, std::vector<LogToken>> formats;   // tokens per format
+    std::unordered_map<std::string, std::string> format_colours;      // colour per format (owned copy)
+    std::unordered_map<std::string, bool> format_toggles;             // enable/disable flag per format
+    size_t max_name_length = 0;                                       // for column alignment
 
-    std::unordered_map<std::string, std::vector<LogToken>> formats;   // unordered_map holding the log tokens for a given format(key)
-    std::unordered_map<std::string, std::string_view> format_colours; // unordered_map associating a format(key) with a log colour
-    
-    size_t max_name_length = 0; // variable to handle column alignment
+    // ---- Context storage ------------------------------------------------
+    std::unordered_map<std::string, std::vector<LoggerContextEntry>> persistent_contexts;
+    std::unordered_map<std::string, std::vector<LoggerContextEntry>> one_shot_contexts;
+    std::size_t next_context_id = 1;
+
+    // ---- Global context storage (applies to every format) ---------------
+    std::vector<LoggerContextEntry> global_contexts;
+    std::vector<LoggerContextEntry> global_one_shot_contexts;
 
     // ==============
     // Helper methods
     // ==============
-    
-    // method to print the current system time with chrono for %T
-    void print_current_time()
+
+    // One reading of the clock, shared by every time token in a log call so
+    // %T, %D, %ms and %Z can never disagree with each other.
+    struct TimeSnapshot
     {
-        auto now = std::chrono::system_clock::now();
-        auto in_time_t = std::chrono::system_clock::to_time_t(now);
-        struct tm tm_buf;  // local buffer on the stack -> thread-safe!
-        
-        #ifdef _WIN32
-        localtime_s(&tm_buf, &in_time_t);
-        #else
-        localtime_r(&in_time_t, &tm_buf);
-        #endif
-        
-        (*output_stream) << std::put_time(&tm_buf, "%X");
-    }
+        std::tm tm{};
+        int ms = 0;
+    };
 
-    // method to print the local date that also formats based on the time_format
-    void print_current_date()
-    {
-        auto now = std::chrono::system_clock::now();
-        auto in_time_t = std::chrono::system_clock::to_time_t(now);
-        struct tm tm_buf;
+    static TimeSnapshot take_time_snapshot();
 
-        #ifdef _WIN32
-        localtime_s(&tm_buf, &in_time_t);
-        #else
-        localtime_r(&in_time_t, &tm_buf);
-        #endif
+    // method to print the time for %T
+    static void print_current_time(std::ostream &stream, const TimeSnapshot &snap);
 
-        if (time_format == "au")
-        {
-            (*output_stream) << std::put_time(&tm_buf, "%d/%m/%Y");
-            return;
-        }
-        (*output_stream) << std::put_time(&tm_buf, "%m/%d/%Y");
-    }
+    // method to print the date for %D, formatted based on the time_format
+    void print_current_date(std::ostream &stream, const TimeSnapshot &snap) const;
 
-    // print milliseconds used for %ms
-    void print_current_milliseconds()
-    {
-        auto now = std::chrono::system_clock::now();
-        auto duration = now.time_since_epoch();
-        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(duration) % 1000;
-        (*output_stream) << std::setfill('0') << std::setw(3) << ms.count();
-    }
+    // print milliseconds used for %ms (and restore previous stream fill character)
+    static void print_current_milliseconds(std::ostream &stream, const TimeSnapshot &snap);
 
     // print local time zone for %Z
-    void print_current_timezone()
-    {
-        auto now = std::chrono::system_clock::now();
-        auto in_time_t = std::chrono::system_clock::to_time_t(now);
-        struct tm tm_buf;
+    static void print_current_timezone(std::ostream &stream, const TimeSnapshot &snap);
 
-        #ifdef _WIN32
-        localtime_s(&tm_buf, &in_time_t);
-        #else
-        localtime_r(&in_time_t, &tm_buf);
-        #endif
+    // Remove a context by unique id (used by scoped `context`).
+    void remove_context_by_id(const std::string &format_name, std::size_t id);
 
-        (*output_stream) << std::put_time(&tm_buf, "%Z");
-    }
+    friend class loggertask;
+    friend class context;
 
 public:
-    // add_format steps through the format string and builds the tokens 
-    void add_format(const std::string &name, const std::string &format_string, std::string_view level_colour = Colour::WHITE)
+    Logger() = default;
+
+    ~Logger();
+
+    // Retained for API compatibility. Logging is synchronous now, so there is
+    // nothing to drain: this is a no-op.
+    void flush();
+
+    // set_enable to enable / disable a specific log type
+    void set_enable(const std::string &name, bool enabled);
+
+    // ============================================================
+    // Context API
+    // ============================================================
+
+    // Turn any streamable value into a deferred renderer. Raw pointers
+    // (excluding char*/void*) are dereferenced at render time, so you can
+    // pass a live address and have its current value captured at log time.
+    // char* / const char* are copied immediately, like std::string.
+    template<typename T>
+    static std::function<std::string()> make_context_renderer(T &&value)
     {
-        std::vector<LogToken> compiled_tokens;
-        std::string literal_buffer = "";
+        using Decayed = std::decay_t<T>;
 
-        for (size_t i = 0; i < format_string.length(); ++i)
+        if constexpr (std::is_pointer_v<Decayed>)
         {
-            if (format_string[i] == '%' && i + 1 < format_string.length())
-            {
-                // Before handling the specifier, flush out any accumulated static text
-                if (!literal_buffer.empty()) 
-                {
-                    compiled_tokens.push_back({TokenType::Literal, literal_buffer});
-                    literal_buffer.clear();
-                }
+            using Pointee = std::remove_cv_t<std::remove_pointer_t<Decayed>>;
 
-                char specifier = format_string[i + 1];
-                switch (specifier)
+            if constexpr (std::is_same_v<Pointee, char>)
+            {
+                // C strings are copied now, like std::string values, so the
+                // caller's buffer may die or change before the line is logged.
+                Decayed c_string = value;
+                std::string stored = c_string == nullptr ? std::string("null") : std::string(c_string);
+
+                return [stored]() -> std::string
                 {
-                    case 'C': compiled_tokens.push_back({TokenType::Colour}); i++; break;
-                    case 'G': compiled_tokens.push_back({TokenType::GreyColour}); i++; break;
-                    case 'c': compiled_tokens.push_back({TokenType::ResetColour}); i++; break;
-                    case 'S': compiled_tokens.push_back({TokenType::Padding}); i++; break;
-                    case 'T': compiled_tokens.push_back({TokenType::Time}); i++; break;
-                    case 'D': compiled_tokens.push_back({TokenType::Date}); i++; break;
-                    case 'Z': compiled_tokens.push_back({TokenType::Timezone}); i++; break;
-                    case 't': compiled_tokens.push_back({TokenType::ThreadId}); i++; break;
-                    case 'N': compiled_tokens.push_back({TokenType::LogLevelName}); i++; break;
-                    case 'M': compiled_tokens.push_back({TokenType::Message}); i++; break;
-                    case '%': compiled_tokens.push_back({TokenType::PercentSign}); i++; break;
-                    case 'F': compiled_tokens.push_back({TokenType::SourceFile}); i++; break;
-                    case 'L': compiled_tokens.push_back({TokenType::SourceLine}); i++; break;
-                    case 'f': compiled_tokens.push_back({TokenType::SourceFunction}); i++; break;
-                    case 'm':
-                        if (i + 2 < format_string.length() && format_string[i + 2] == 's') 
-                        {
-                            compiled_tokens.push_back({TokenType::Milliseconds});
-                            i += 2; // Skip 'm' and 's'
-                        } 
-                        else 
-                        {
-                            literal_buffer += '%'; // Treat a lone %m as literal text
-                        }
-                        break;
-                    default:
-                        literal_buffer += format_string[i]; // Unknown specifier, keep raw
-                        break;
-                }
+                    return stored;
+                };
+            }
+            else if constexpr (!std::is_same_v<Pointee, void> &&
+                               logger_is_streamable<Pointee>::value)
+            {
+                auto ptr = value;
+
+                return [ptr]() -> std::string
+                {
+                    if (ptr == nullptr)
+                    {
+                        return "null";
+                    }
+
+                    std::ostringstream os;
+                    os << *ptr;
+                    return os.str();
+                };
             }
             else
             {
-                literal_buffer += format_string[i];
+                // Treat as a plain value (void* and non-streamable pointees).
+                Decayed stored = value;
+
+                return [stored]() -> std::string
+                {
+                    std::ostringstream os;
+                    os << stored;
+                    return os.str();
+                };
+            }
+        }
+        else
+        {
+            Decayed stored = std::forward<T>(value);
+
+            return [stored]() -> std::string
+            {
+                std::ostringstream os;
+                os << stored;
+                return os.str();
+            };
+        }
+    }
+
+    // Persistent context: stays attached to the format until removed.
+    // `colour` is optional; when empty, no colour override is emitted and the
+    // context renders in whatever colour is currently active.
+    template<typename T>
+    void add_context(const std::string &format_name, const std::string &name, T &&value,
+                     std::string_view colour = {})
+    {
+        std::lock_guard<std::mutex> lock(task_mutex);
+
+        auto render = make_context_renderer(std::forward<T>(value));
+        auto &vec = persistent_contexts[format_name];
+
+        std::string colour_storage(colour);
+
+        for (auto &entry : vec)
+        {
+            if (entry.name == name)
+            {
+                entry.render = std::move(render);
+                entry.colour = std::move(colour_storage);
+                entry.id = next_context_id++;
+                return;
             }
         }
 
-        // Flush remaining literal characters
-        if (!literal_buffer.empty()) 
+        vec.push_back({name, std::move(render), next_context_id++, std::move(colour_storage)});
+    }
+
+    // Remove a persistent context by name.
+    void remove_context(const std::string &format_name, const std::string &name);
+
+    // Scoped context: removed automatically when the returned object dies.
+    template<typename T>
+    context begin_context(const std::string &format_name, const std::string &name, T &&value,
+                          std::string_view colour = {})
+    {
+        std::lock_guard<std::mutex> lock(task_mutex);
+
+        auto render = make_context_renderer(std::forward<T>(value));
+        std::size_t id = next_context_id++;
+
+        persistent_contexts[format_name].push_back(
+            {name, std::move(render), id, std::string(colour)}
+        );
+
+        return context(this, format_name, name, id);
+    }
+
+    // One-shot context: lives for exactly one matching log call.
+    template<typename T>
+    void add_context_once(const std::string &format_name, const std::string &name, T &&value,
+                          std::string_view colour = {})
+    {
+        std::lock_guard<std::mutex> lock(task_mutex);
+
+        auto render = make_context_renderer(std::forward<T>(value));
+        auto &vec = one_shot_contexts[format_name];
+
+        std::string colour_storage(colour);
+
+        for (auto &entry : vec)
         {
-            compiled_tokens.push_back({TokenType::Literal, literal_buffer});
+            if (entry.name == name)
+            {
+                entry.render = std::move(render);
+                entry.colour = std::move(colour_storage);
+                return;
+            }
         }
 
-        std::lock_guard<std::mutex> lock(output_mutex);
-        format_colours[name] = level_colour;
-        max_name_length = std::max(max_name_length, name.length());
-        formats[name] = std::move(compiled_tokens);
+        vec.push_back({name, std::move(render), 0, std::move(colour_storage)});
     }
 
-    // public setter for the output steam 
-    void set_output_stream(std::ostream& stream) 
+    // ------------------------------------------------------------
+    // Global contexts: not bound to a single format name.
+    //
+    // They render on every registered format that has a %con token, and on
+    // the final line of every task. If a format-specific context has the same
+    // name as a global one, the format-specific one wins for that format.
+    // ------------------------------------------------------------
+
+    // Global persistent context: stays attached to every format until removed
+    // with remove_global_context. Re-adding the same name replaces the value.
+    template<typename T>
+    void add_global_context(const std::string &name, T &&value, std::string_view colour = {})
     {
-        std::lock_guard<std::mutex> lock(output_mutex);
-        output_stream = &stream;
+        std::lock_guard<std::mutex> lock(task_mutex);
+
+        auto render = make_context_renderer(std::forward<T>(value));
+        std::string colour_storage(colour);
+
+        for (auto &entry : global_contexts)
+        {
+            if (entry.name == name)
+            {
+                entry.render = std::move(render);
+                entry.colour = std::move(colour_storage);
+                entry.id = next_context_id++;
+                return;
+            }
+        }
+
+        global_contexts.push_back({name, std::move(render), next_context_id++, std::move(colour_storage)});
     }
+
+    // Global one-shot context: lives for exactly one log call of any format,
+    // then is discarded. The next log call (whatever its level) consumes it.
+    template<typename T>
+    void add_global_context_once(const std::string &name, T &&value, std::string_view colour = {})
+    {
+        std::lock_guard<std::mutex> lock(task_mutex);
+
+        auto render = make_context_renderer(std::forward<T>(value));
+        std::string colour_storage(colour);
+
+        for (auto &entry : global_one_shot_contexts)
+        {
+            if (entry.name == name)
+            {
+                entry.render = std::move(render);
+                entry.colour = std::move(colour_storage);
+                return;
+            }
+        }
+
+        global_one_shot_contexts.push_back({name, std::move(render), 0, std::move(colour_storage)});
+    }
+
+    // Remove a global persistent context by name.
+    void remove_global_context(const std::string &name);
+
+    // ============================================================
+    // Format registration
+    // ============================================================
+
+    // add_format steps through the format string and builds the tokens
+    void add_format(const std::string &name, const std::string &format_string, std::string_view level_colour = Colour::WHITE);
+
+    // public setter for the output stream
+    void set_output_stream(std::ostream& stream);
+
+    // Redirect all log output to a file. Mode defaults to append.
+    // Returns false if the file could not be opened. A previous set_file sink is
+    // closed first, so on failure output falls back to std::cout in that case.
+    bool set_file(const std::string& path, std::ios::openmode mode = std::ios::app);
+
+    // Close any open file and go back to std::cout
+    void set_console();
+
+    // Toggle ANSI escape sequences on/off
+    void set_colour_enabled(bool enabled);
 
     // quick public method to change private date format string
+    void change_date_format(std::string type);
 
-    void change_date_format(std::string type)
-    {
-        if (type == "au" || type == "us")
-        {
-            std::lock_guard<std::mutex> lock(output_mutex);
-            time_format = type;
-        }
-    }
+    loggertask begin_main(const std::string &format_name, const std::string &message);
 
-    void log(const std::string &format_name, const std::string &message, const std::source_location location = std::source_location::current())
-    {
-        // Lock the entire log operation, including shared state reads (thread-safe).
-        std::lock_guard<std::mutex> lock(output_mutex);
-
-        auto it = formats.find(format_name);
-        if (it == formats.end())
-        {
-            (*output_stream) << "[UNREGISTERED] " << message << "\n";
-            return;
-        }
-
-        const std::vector<LogToken> &tokens = it->second;
-        std::string_view level_colour = format_colours[format_name]; 
-
-        // log through all the tokens
-        for (const auto &token : tokens)
-        {   
-            // switch based on token type
-            switch (token.type)
-            {
-                case TokenType::Literal:
-                    (*output_stream) << token.value;
-                    break;
-
-                case TokenType::Colour:
-                    (*output_stream) << level_colour;
-                    break;
-
-                case TokenType::GreyColour:
-                    (*output_stream) << Colour::GREY;
-                    break;
-
-                case TokenType::ResetColour:
-                    (*output_stream) << Colour::RESET;
-                    break;
-
-                case TokenType::Padding:
-                    if (format_name.length() < max_name_length) 
-                    {
-                        (*output_stream) << std::string(max_name_length - format_name.length(), ' ');
-                    }
-                    break;
-
-                case TokenType::Time:
-                    print_current_time();
-                    break;
-
-                case TokenType::Date:
-                    print_current_date();
-                    break;
-
-                case TokenType::Timezone:
-                    print_current_timezone();
-                    break;
-
-                case TokenType::Milliseconds:
-                    print_current_milliseconds();
-                    break;
-
-                case TokenType::ThreadId:
-                    (*output_stream) << std::this_thread::get_id();
-                    break;
-
-                case TokenType::LogLevelName:
-                    (*output_stream) << format_name;
-                    break;
-
-                case TokenType::Message:
-                    (*output_stream) << message;
-                    break;
-
-                case TokenType::PercentSign:
-                    (*output_stream) << '%';
-                    break;
-
-                case TokenType::SourceFile: {
-                    const char* file = location.file_name();
-                    if (file == nullptr || file[0] == '\0') 
-                    {
-                        (*output_stream) << "UnknownFile";
-                    } 
-                    else 
-                    {
-                        (*output_stream) << file;
-                    }
-
-                    // yes ik I can use std::cout << ((file == nullptr || file[0] == '\0') ? "UnknownFile" : file); but no one can read that so
-                    break;
-                }
-
-                case TokenType::SourceLine:
-                    if (location.line() == 0) 
-                    {
-                        (*output_stream) << "unknown_line";
-                    }
-                    else 
-                    {
-                        (*output_stream) << location.line();
-                    }
-                    
-                    // can also probably use a ternary operator here but screw you
-                    break;
-
-                case TokenType::SourceFunction: {
-                    const char* func = location.function_name();
-                    if (func == nullptr || func[0] == '\0') 
-                    {
-                        (*output_stream) << "unknown_method";
-                    } 
-                    else 
-                    {
-                        (*output_stream) << func;
-                    }
-
-                    // yes ik I can do std::cout << ((func == nullptr || func[0] == '\0') ? "unknown_method" : func); but no one can read that so
-                    break;
-                }
-            }
-        }
-
-        (*output_stream) << Colour::RESET << "\n";
-    }
+    void log(const std::string &format_name, const std::string &message, const std::source_location location = std::source_location::current());
 };
+
+// ============================================================
+// Template definitions that require Logger to be complete
+// ============================================================
+
+template<typename T>
+void loggertask::add_context(const std::string &name, T &&value, std::string_view colour)
+{
+    if (logger == nullptr || node == nullptr)
+    {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(logger->task_mutex);
+
+    if (node->ended)
+    {
+        return;
+    }
+
+    auto render = Logger::make_context_renderer(std::forward<T>(value));
+    node->contexts.push_back({name, std::move(render), 0, std::string(colour)});
+}

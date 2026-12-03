@@ -1,140 +1,178 @@
 # Light-Weight-Logger
 
-Format-string driven terminal logging library for C++, C# and Java.
+Format-string driven terminal logging library for C++, C and Java.
 
 > Licensed under the [GNU Lesser General Public License v2.1](LICENSE)
 > | Source: [github.com/PenguineDavid/light-weight-logger](https://github.com/PenguineDavid/light-weight-logger)
+> | Release notes: [CHANGELOG.md](CHANGELOG.md)
 
 ---
 
 ## Table of Contents
 
 - [Overview](#overview)
+- [Repository Layout](#repository-layout)
 - [Design: Compile Once, Log Fast](#design-compile-once-log-fast)
 - [Format Specifier Reference](#format-specifier-reference)
 - [Preset Format Styles](#preset-format-styles)
+- [Concepts](#concepts)
+  - [Contexts](#contexts)
+  - [Tasks](#tasks)
+  - [Output Sinks and Colour](#output-sinks-and-colour)
 - [C++ Implementation](#c-implementation)
-- [C# Implementation](#c-implementation-1)
+- [C Implementation](#c-implementation-1)
 - [Java Implementation](#java-implementation)
-- [Cross-Port Comparison: Thread Safety and Platform Handling](#cross-port-comparison-thread-safety-and-platform-handling)
+- [C# Implementation](#c-implementation-2)
+- [Cross-Port Comparison](#cross-port-comparison)
+- [Building the Examples](#building-the-examples)
 - [License](#license)
 
 ---
 
 ## Overview
 
-Logger is a lightweight, zero-dependency terminal logging library. Instead of a fixed set of log levels with hard-coded output, it gives you a format-string mini-language. You register named levels at runtime, attach a format string and an ANSI colour to each, and call `log()` / `Log()` with a level name and message.
+Logger is a lightweight, zero-dependency terminal logging library. Instead of a fixed set of log levels with hard-coded output, it gives you a format-string mini-language. You register named levels at runtime, attach a format string and an ANSI colour to each, and call `log` with a level name and a message.
 
 **Key properties:**
 
 - No third-party dependencies in any port
-- Single-file drop-in for C++ (`Logger.hpp`), two-file for C# and Java
 - Format strings are parsed once, at registration, not on every log call (see below)
-- ANSI colour output via the `Colour` constants shipped with each port
+- ANSI colour output via the colour constants shipped with each port
 - Dynamic `%S` padding keeps level names column-aligned automatically as you register more levels
-- Source-location capture (`%F`, `%L`, `%f`) available in all three ports, each using the cheapest mechanism its language offers
+- **Contexts**: attach `[name: value]` pairs to a level, to every level (global), for one line (one-shot), for a block (scoped), or read lazily at log time
+- **Tasks**: log a tree of steps and sub-steps, emitted as one multi-line log call when the whole tree has finished
+- Source-location capture (`%F`, `%L`, `%f`) in every port, using the cheapest mechanism each language offers
+- Output can go to the console, any stream, or a file, and colour can be switched off for files
 - Date format switchable between AU (`DD/MM/YYYY`) and US (`MM/DD/YYYY`) at runtime
-- A runtime-swappable output stream (`set_output_stream` / `SetOutputStream` / `setOutputStream`) in all three ports, so output can be redirected to a file or in-memory buffer instead of the console
+- Thread-safe in every port: concurrent `log` calls never interleave within a line
+
+---
+
+## Repository Layout
+
+```
+logger-3.0/
+  README.md
+  CHANGELOG.md
+  LICENSE
+  CPP/
+    include/Logger.hpp    C++20 API (needs Logger.cpp)
+    src/Logger.cpp
+    main.cpp              example
+  c/
+    include/Logger.h      C11 API
+    src/Logger.c
+    main.c                example
+  java/
+    src/Logger.java       Java 21+, package include
+    src/Colour.java
+    main.java             example
+```
 
 ---
 
 ## Design: Compile Once, Log Fast
 
-This is the main structural optimization in the current codebase, and it applies identically across all three ports.
+This is the main structural optimization, and it applies identically across all ports.
 
-`add_format` / `AddFormat` / `addFormat` walks the format string character by character exactly once, at registration time, and turns it into a list of `LogToken` objects (an enum tag plus, for literal text, the stored string). This compiled token list is what gets stored against the level name, not the raw format string.
+`add_format` / `addFormat` walks the format string character by character exactly once, at registration time, and turns it into a list of tokens (an enum tag plus, for literal text, the stored string). The compiled token list is what gets stored against the level name, not the raw format string.
 
-`log` / `Log` never re-parses a format string. It just iterates the pre-compiled token list and switches on the token type, filling in the few tokens that need live data (time, date, milliseconds, thread id, source location). This means:
+`log` never re-parses a format string. It iterates the pre-compiled token list and switches on the token type, filling in the few tokens that need live data (time, date, milliseconds, thread id, source location, contexts).
 
 - Registering a level is O(length of format string), done once.
-- Every subsequent `log()` call for that level is O(number of tokens), with no string scanning, no branching on characters, and no re-detection of specifiers.
-- Adding more registered levels does not slow down logging on existing levels; only `%S` padding recalculates (`max_name_length` / `_maxNameLength` / `maxNameLength`), and that is an O(1) max comparison, not a rescan of every format.
-
-If you are logging on a hot path, this is why: the cost you pay is in `add_format`, once, during setup. The cost at each `log()` call is just token dispatch and metadata formatting.
-
-> **Note:** `%F`, `%L` and `%f` still add per-call overhead relative to other tokens, because resolving the call site is inherently a runtime operation in all three languages. How much overhead differs a lot by port, see the [comparison table](#cross-port-comparison-thread-safety-and-platform-handling) below.
+- Every subsequent `log()` call for that level is O(number of tokens), with no string scanning.
+- Adding more levels does not slow down existing ones. Only `%S` padding depends on the longest registered name, and that is a running maximum.
+- The clock is read at most once per line, and only if the format has a time token, so `%T`, `%D`, `%ms` and `%Z` always agree with each other.
+- Source location is only resolved if the level's format contains `%F`, `%L` or `%f` (in Java this matters, because it is a stack walk; in C and C++ it is free).
 
 ---
 
 ## Format Specifier Reference
 
-Every format string is a plain string in which any two-character sequence starting with `%` is treated as a specifier. All other characters are emitted verbatim. Specifiers are compiled left-to-right in a single pass at registration time.
+Every format string is a plain string in which any two-character sequence starting with `%` is treated as a specifier (`%ms` and `%con` are three and four characters). All other characters are emitted verbatim. Specifiers are compiled left-to-right in a single pass at registration time. An unknown specifier, a lone `%m`, or a trailing `%` is kept as literal text.
 
 ### Colour Specifiers
 
 | Specifier | Description |
 |-----------|-------------|
-| `%C` | Emit the ANSI colour code registered for this level. Use at the start of coloured regions. |
-| `%G` | Emit ANSI grey (`\033[90m`). Typically used for metadata/secondary information. |
+| `%C` | Emit the ANSI colour registered for this level. |
+| `%G` | Emit ANSI grey (`\033[90m`). Typically used for metadata. |
 | `%c` | Emit ANSI reset (`\033[0m`). Required to close any colour region. |
+
+If the format does not end with `%c`, a reset is appended automatically after the last token so colour never leaks into the next line.
 
 ### Layout Specifiers
 
 | Specifier | Description |
 |-----------|-------------|
-| `%S` | Emit trailing spaces to align the level name column with the longest registered name. Recalculated automatically when new levels are added. |
+| `%S` | Trailing spaces to align with the longest registered level name. |
 | `%%` | Literal percent sign. |
 
 ### Metadata Specifiers
 
 | Specifier | Description |
 |-----------|-------------|
-| `%N` | Level name (the string you passed to `add_format` / `AddFormat` / `addFormat`). |
-| `%M` | The log message passed to `log()` / `Log()`. |
-| `%T` | Current wall-clock time: `HH:MM:SS`. |
-| `%D` | Current date: `DD/MM/YYYY` (AU) or `MM/DD/YYYY` (US). Controlled by `change_date_format`. |
-| `%ms` | Current milliseconds component (`000`-`999`). Three-character sequence: `%`, `m`, `s`. |
-| `%Z` | System timezone name or abbreviation (e.g. `AEST`, `PST`, `UTC`). Resolution differs by port and OS, see below. |
-| `%t` | Current thread ID. `std::this_thread::get_id()` in C++, `Environment.CurrentManagedThreadId` in C#, `Thread.currentThread().threadId()` in Java. |
+| `%N` | Level name. |
+| `%M` | The log message. |
+| `%T` | Wall-clock time `HH:MM:SS`. |
+| `%D` | Date `DD/MM/YYYY` (AU, default) or `MM/DD/YYYY` (US). |
+| `%ms` | Milliseconds `000`-`999`. |
+| `%Z` | Local time zone name or abbreviation. See the per-port notes. |
+| `%t` | Current thread id. |
+| `%con` | The contexts attached to this level. See [Contexts](#contexts). |
 
 ### Source Location Specifiers
 
 | Specifier | Description |
 |-----------|-------------|
 | `%F` | Source file of the call site. |
-| `%L` | Line number of the `log()` call. |
+| `%L` | Line number of the call site. |
 | `%f` | Function or method name at the call site. |
 
-How each port resolves these is one of the bigger differences between them, covered in the [comparison table](#cross-port-comparison-thread-safety-and-platform-handling).
+C++ prints the path exactly as the compiler saw it (`__FILE__`), C the same, Java prints the bare file name. Missing values print `UnknownFile`, `unknown_line` and `unknown_method`.
+
+### How `%con` handles spaces
+
+`%con` takes one space from the literal on each side and puts it back only when there is something to separate. So `A %con B` prints `A B` with no contexts and `A [k: 1] B` with one, never a double space. With no space next to `%con` nothing is added (`%con|%M` prints `[k: 1]|msg`).
+
+`%con` is always parsed as the contexts token, so you cannot write a reset immediately followed by the literal text `on`. Put something between them.
 
 ---
 
 ## Preset Format Styles
 
-The three format strings below are demonstrated in the example files. They are ordinary strings, copy, modify, or ignore them.
+These strings are used by the example files. They are ordinary strings: copy, modify, or ignore them.
 
 ### Style 1: Modern Standard
 
 ```
-%C[%N]%c%S %G[%D %T %Z]%c -> %M
+%C[%N]%c%S %G[%D %T %Z]%c %con -> %M
 ```
 
 <img width="387" height="38" alt="Screenshot 2026-06-15 193518" src="https://github.com/user-attachments/assets/996a6b31-6c6c-4399-942b-ef085458e773" />
 
----
-
 ### Style 2: Clean Pipe Minimalist
 
 ```
-%C %N %c%S | %G%T %Z%c | %M
+%C %N %c%S | %G%T %Z%c %con | %M
 ```
 
 <img width="356" height="37" alt="Screenshot 2026-06-15 193549" src="https://github.com/user-attachments/assets/5d18c676-fb53-4f63-b98b-2e92ed0a1166" />
 
----
-
 ### Style 3: Cloud Engine (with source metadata)
 
 ```
-%G%D %T.%ms %Z%c %C<%N>%c%S %M %G(%F:%L)%c
+%G%D %T.%ms %Z%c %C<%N>%c%S %con %M %G(%F:%L)%c
 ```
 
 <img width="468" height="39" alt="Screenshot 2026-06-16 000859" src="https://github.com/user-attachments/assets/85e0da74-685a-4981-8630-b62369cfeaa6" />
 
----
+(The screenshots predate `%con`. With no contexts attached the output is identical.)
+
+More ideas:
 
 ```
-// Compact -- just level and message, no timestamp
+// Compact: just level and message
 %C[%N]%c%S %M
 
 // ISO-style with milliseconds
@@ -147,15 +185,83 @@ The three format strings below are demonstrated in the example files. They are o
 %C%N%c%S %M %G@ %F:%L in %f%c
 ```
 
+Style 1 is the best fit for tasks, because the message is the last field and the tree prints cleanly underneath it. With style 3 the `(file:line)` tail would follow the last tree line.
+
+---
+
+## Concepts
+
+### Contexts
+
+A context is a named value shown as `[name: value]` wherever the format has `%con`. There are several kinds:
+
+| Kind | Lives until | Applies to |
+|------|-------------|------------|
+| Persistent | removed by name | one level |
+| One-shot | the next line logged on that level | one level |
+| Scoped | the scope ends (RAII, `try`-with-resources, or an explicit end call) | one level |
+| Global persistent | removed by name | every level |
+| Global one-shot | the next line logged on any level | every level |
+
+Rules:
+
+- Order on a line: global persistent, global one-shot, level persistent, level one-shot.
+- A level context with the same name as a global one **overrides** it on that level, and the global one is hidden there.
+- Adding a persistent or one-shot context with an existing name replaces it. Scoped contexts always append, even if the name exists.
+- One-shot contexts are consumed only by a line that is actually written. A disabled level or an unregistered name consumes nothing.
+- Each context has an optional colour. When set, `[name: value]` is wrapped in it and reset afterwards.
+- Contexts can be attached to a name before that level is registered; they take effect once it is.
+
+**Values.** What "value" can be differs by language, but the model is the same: plain values are captured when you add the context, and lazy values are read each time a line is logged.
+
+| | Plain (captured at add time) | Lazy (read at log time) |
+|---|---|---|
+| C++ | any `operator<<` type, `std::string`, `const char*` (copied) | a pointer to a streamable type, e.g. `&queue_depth`. A null pointer renders `null` |
+| C | integers, floats, `char *` (copied) via `_Generic` | `int *`, `long long *`, `unsigned *`, `double *`, or a callback via `logger_value_fn` |
+| Java | any object, rendered with `String.valueOf` when added | a `Supplier<?>`, e.g. `queue::size` |
+
+A lazy pointer must stay valid until the context is removed. Remove the context (or end the scope) before the variable is destroyed.
+
+**Callbacks and suppliers run while the logger holds its internal lock.** They must be quick and must not call the logger.
+
+### Tasks
+
+A task logs a tree of steps. Nothing is printed until the root and every sub-task have ended. Then the whole tree is emitted as one log call, so lines from other threads never land in the middle of it:
+
+```
+[INFO]    [02/12/2026 22:36:02 UTC] [app: demo] -> Deploying release 2.4.1
+├─ [user: david] Fetching manifest
+├─ Build
+│  ├─ [user: david] [target: x86_64] Compiling 214 files
+│  └─ [user: david] [target: x86_64] Linking
+└─ [user: david] Uploading artifacts
+```
+
+- The first line is the root's message, formatted with the root's level format. The tree follows, drawn in the level colour with grey text.
+- A context added to a task appears inline on that task's lines, captured at the moment each line is logged. A sub-task inherits its parent's contexts as they are when the sub-task is created, so adding a context to the parent afterwards does not reach it.
+- Ending a task twice, or using a task after it ended, does nothing.
+- Ending a parent before its children is fine. The tree is emitted when the last open node ends.
+- A task that is never ended is never emitted.
+- The `%F`/`%L`/`%f` of a task line is the call that ended the root. In C++, ending by destructor reports a location inside the library.
+
+### Output Sinks and Colour
+
+- The default sink is the console (`stdout` / `std::cout` / `System.out`). Every line is written and flushed before `log` returns.
+- You can redirect to a stream you own. The logger never closes a stream you pass in.
+- `set_file` opens a file the logger owns and closes it when you switch sinks or destroy the logger. It returns false and keeps the previous output if the file cannot be opened (see the per-port notes for one C++ detail).
+- `set_console` goes back to the console and closes any file opened by `set_file`.
+- `set_colour_enabled(false)` removes every ANSI escape: level colour, `%C`/`%G`/`%c`, context colours and tree colours. Use it for files.
+- Disabled levels (`set_enable`) log nothing. Logging to an unregistered name prints `[UNREGISTERED] message` with no formatting.
+
 ---
 
 ## C++ Implementation
 
-**Standard:** C++20 | **File:** `Logger.hpp` | **Namespace:** `Colour` (ANSI constants)
+**Standard:** C++20 | **Files:** `Logger.hpp` + `Logger.cpp` | **Namespace:** `Colour` (ANSI constants) | **Types:** `Logger`, `loggertask`, `context`
 
 ### Setup
 
-`Logger.hpp` is header-only. Drop it anywhere on your include path and include it directly, no build system integration required.
+`Logger.hpp` is no longer header-only. Add `Logger.cpp` to your build, and put the folder containing `Logger.hpp` on your include path (`-ICPP/include` below).
 
 ```cpp
 #include "Logger.hpp"
@@ -164,201 +270,260 @@ int main()
 {
     Logger logger;
 
-    std::string fmt = "%C[%N]%c%S %G[%D %T %Z]%c -> %M";
-    logger.add_format("INFO",    fmt, Colour::CYAN);
-    logger.add_format("SUCCESS", fmt, Colour::GREEN);
-    logger.add_format("WARN",    fmt, Colour::YELLOW);
-    logger.add_format("ERROR",   fmt, Colour::RED);
+    std::string fmt = "%C[%N]%c%S %G[%D %T %Z]%c %con -> %M";
+    logger.add_format("INFO",  fmt, Colour::CYAN);
+    logger.add_format("WARN",  fmt, Colour::YELLOW);
+    logger.add_format("ERROR", fmt, Colour::RED);
 
-    logger.log("INFO",    "Initializing core subsystem components.");
-    logger.log("SUCCESS", "Database connection established smoothly.");
-    logger.log("WARN",    "High memory usage detected on node cluster.");
-    logger.log("ERROR",   "Failed to write to write-ahead log!");
+    logger.log("INFO", "Starting up");
+
+    logger.add_global_context("app", "demo", Colour::CYAN);
+    logger.add_context("ERROR", "code", 503, Colour::RED);
+    logger.log("ERROR", "Upstream failed");     // [app: demo] [code: 503]
+
+    int depth = 0;
+    {
+        auto scope = logger.begin_context("WARN", "queue", &depth);  // lazy
+        depth = 17;
+        logger.log("WARN", "Queue is filling");                      // [queue: 17]
+    }                                                                // removed here
+
+    auto task = logger.begin_main("INFO", "Deploying");
+    task.add_context("user", "david");
+    task.log("Fetching manifest");
+    auto build = task.begin("Build");
+    build.log("Compiling");
+    build.end();
+    task.end();                                 // emits the tree
 }
 ```
 
 ### Compile
 
 ```sh
-# GCC / Clang (Linux, macOS)
-g++ -std=c++20 -o app main.cpp
+# GCC / Clang (Linux, macOS), from the repository root
+g++ -std=c++20 -ICPP/include -o app main.cpp CPP/src/Logger.cpp -pthread
 
 # MSYS2 ucrt64 (Windows)
-g++ -std=c++20 -o app.exe main.cpp
+g++ -std=c++20 -ICPP/include -o app.exe main.cpp CPP/src/Logger.cpp
 ```
-
-### Linux Support
-
-The C++ port is written directly against POSIX where the standard library does not already abstract the platform away:
-
-- Every time/date helper (`print_current_time`, `print_current_date`, `print_current_timezone`) branches on `_WIN32`. On Windows it calls `localtime_s`, on Linux and macOS it calls `localtime_r`. Both are the reentrant, thread-safe variants of `localtime`, the difference is only in argument order between the two platform APIs, not in safety.
-- `%Z` timezone output comes straight from `std::put_time(&tm_buf, "%Z")`, which on glibc-based Linux already returns a short abbreviation (`AEST`, `UTC`), so there is no extra parsing needed on that platform, unlike the C# port.
-- Source location uses `std::source_location::current()` as a default argument, resolved by the compiler at the call site rather than walked at runtime. This works identically on GCC and Clang under Linux and needs no debug symbols, no PDB-equivalent, and no stack introspection at all.
-
-### Thread Safety
-
-The whole `Logger` instance is guarded by a single `std::mutex` (`output_mutex`):
-
-- `add_format` takes `std::lock_guard<std::mutex>` before touching `formats`, `format_colours`, or `max_name_length`. Registering levels from multiple threads is safe.
-- `change_date_format` takes the same lock before touching `time_format`.
-- `log` takes the same lock for the entire call, covering both the map lookups and every character written to `output_stream`. Two threads logging at once cannot interleave their output, and a thread registering a new level cannot race with a thread mid-log.
-
-This is the strictest of the three ports: one mutex, held for the full duration of any public method, no partially-protected state.
 
 ### API Reference
 
-#### `void add_format(const std::string& name, const std::string& format_string, std::string_view level_colour = Colour::WHITE)`
+#### Logger
 
-Register a named log level. Calling again with the same `name` replaces the format string and colour. `max_name_length` is updated so `%S` padding stays consistent. Thread-safe.
+| Member | Description |
+|--------|-------------|
+| `void add_format(const std::string& name, const std::string& format_string, std::string_view level_colour = Colour::WHITE)` | Register or replace a level. The colour is copied, so it may come from a temporary. |
+| `void set_enable(const std::string& name, bool enabled)` | Enable or disable a level. |
+| `void log(const std::string& format_name, const std::string& message, std::source_location location = std::source_location::current())` | Emit a line. Do not pass `location`. |
+| `void change_date_format(std::string type)` | `"au"` (default) or `"us"`. Anything else is ignored. |
+| `void set_output_stream(std::ostream& stream)` | Redirect to a stream you own. |
+| `bool set_file(const std::string& path, std::ios::openmode mode = std::ios::app)` | Log to a file. Returns false if it cannot be opened. |
+| `void set_console()` | Back to `std::cout`, closing any file. |
+| `void set_colour_enabled(bool enabled)` | Toggle all ANSI output. |
+| `void flush()` | No-op, kept for compatibility. Output is already flushed per line. |
 
-#### `void log(const std::string& format_name, const std::string& message, const std::source_location location = std::source_location::current())`
+#### Contexts (all templates, `T` is any streamable value)
 
-Emit a log line. If `format_name` does not match a registered level, outputs `[UNREGISTERED]` followed by the message. Do not pass `location`, the compiler-supplied default captures the call site automatically. Thread-safe.
+| Member | Description |
+|--------|-------------|
+| `add_context(format_name, name, value, colour = {})` | Persistent. Replaces an existing name. |
+| `add_context_once(format_name, name, value, colour = {})` | One-shot for that level. |
+| `context begin_context(format_name, name, value, colour = {})` | Scoped. Removed when the returned `context` is destroyed or `pop()` is called. |
+| `remove_context(format_name, name)` | Remove a persistent context. |
+| `add_global_context(name, value, colour = {})` | Global persistent. |
+| `add_global_context_once(name, value, colour = {})` | Global one-shot. |
+| `remove_global_context(name)` | Remove a global persistent context. |
 
-#### `void change_date_format(std::string type)`
+`context` is move-only. `pop()` is idempotent.
 
-Switch date formatting. Accepts `"au"` (DD/MM/YYYY, default) or `"us"` (MM/DD/YYYY). Any other value is silently ignored. Thread-safe.
+#### Tasks
 
-#### `void set_output_stream(std::ostream& stream)`
+| Member | Description |
+|--------|-------------|
+| `loggertask Logger::begin_main(format_name, message)` | Start a root task. |
+| `loggertask::log(message)` | Add a line. |
+| `loggertask loggertask::begin(message)` | Start a sub-task. Returns an inert task if this one has ended. |
+| `loggertask::add_context(name, value, colour = {})` | Attach a context (inherited by later sub-tasks). |
+| `loggertask::end()` | End the task. Also called by the destructor. |
 
-Redirect output to any `std::ostream` (a file stream, a `std::stringstream`, etc.). Thread-safe.
+`loggertask` is move-only, and a default-constructed one is inert.
 
-### Colour Constants
+#### Colour constants
 
-```cpp
-Colour::RESET    // \033[0m
-Colour::BLACK    // \033[30m
-Colour::RED      // \033[31m
-Colour::GREEN    // \033[32m
-Colour::YELLOW   // \033[33m
-Colour::BLUE     // \033[34m
-Colour::MAGENTA  // \033[35m
-Colour::CYAN     // \033[36m
-Colour::WHITE    // \033[37m
-Colour::GREY     // \033[90m
-```
+`Colour::RESET`, `BLACK`, `RED`, `GREEN`, `YELLOW`, `BLUE`, `MAGENTA`, `CYAN`, `WHITE`, `GREY`, all `constexpr std::string_view` in namespace `Colour`.
 
-All constants are `constexpr std::string_view` defined in namespace `Colour`.
+### Notes
 
-### Dependencies
-
-All standard library:
-
-| Header | Used for |
-|--------|----------|
-| `<iostream>`, `<string>`, `<unordered_map>` | Core I/O and storage |
-| `<chrono>`, `<iomanip>` | Timestamp formatting |
-| `<source_location>` | C++20. Required for `%F`, `%L`, `%f` |
-| `<mutex>` | Locking for `add_format`, `change_date_format`, `log` |
-| `<thread>` | `%t` (thread ID) |
-| `<algorithm>` | `std::max` for `max_name_length` |
+- **Lifetime:** a `context` or `loggertask` must not outlive the `Logger` it came from.
+- **`set_file` failure:** it closes the previous file first. If a file sink was active and the new open fails, output falls back to `std::cout`.
+- **Platform:** time helpers use `localtime_r` (POSIX) or `localtime_s` (Windows). `%Z` comes from `std::put_time`, which gives `AEST` or `UTC` on glibc and macOS but may give a long name on Windows.
+- **Locale:** `%T` uses the C library's `%X`, which is `HH:MM:SS` in the default "C" locale. If your program calls `setlocale`, it may differ.
+- **Thread safety:** two mutexes. `task_mutex` guards formats, contexts, tasks and flags and is held while a line is built. `output_mutex` guards the sink and is held only while the finished line is written. Every public method may be called from any thread, including registering levels while others log.
 
 ---
 
-## C# Implementation
+## C Implementation
 
-**Runtime:** .NET 8+ | **Files:** `Logger.cs` + `Colour.cs` | **Namespace:** `include`
+**Standard:** C11 (for the type-dispatching macros) | **Files:** `include/Logger.h` + `src/Logger.c` | **Linking:** `-lpthread` on POSIX
+
+The design maps from C++ like this:
+
+| C++ | C |
+|-----|---|
+| `class Logger` | opaque `Logger *`, created with `logger_create`, freed with `logger_destroy` |
+| member functions | `logger_*` free functions taking the handle first |
+| `class loggertask` | opaque `LoggerTask *`, `logger_task_*` |
+| RAII `context` | `LoggerScope` value, ended with `logger_scope_end` |
+| `std::source_location` | `__FILE__`, `__LINE__`, `__func__`, captured by macros |
+| `template<T> add_context` | `LoggerValue`, built by C11 `_Generic` |
+| `std::string` messages | printf-style `logger_logf` and `logger_task_logf` |
 
 ### Setup
 
-Add both files to your project. No NuGet packages required.
+```c
+#include "Logger.h"
 
-```csharp
-using include;
+int main(void)
+{
+    Logger *lg = logger_create();
 
-Logger logger = new Logger();
+    const char *fmt = "%C[%N]%c%S %G[%D %T %Z]%c %con -> %M";
+    logger_add_format(lg, "INFO",  fmt, LOGGER_COLOUR_CYAN);
+    logger_add_format(lg, "ERROR", fmt, LOGGER_COLOUR_RED);
 
-string fmt = "%C[%N]%c%S %G[%D %T %Z]%c -> %M";
-logger.AddFormat("INFO",    fmt, Colour.CYAN);
-logger.AddFormat("SUCCESS", fmt, Colour.GREEN);
-logger.AddFormat("WARN",    fmt, Colour.YELLOW);
-logger.AddFormat("ERROR",   fmt, Colour.RED);
+    logger_log(lg, "INFO", "Starting up");
+    logger_logf(lg, "INFO", "Processed %d items in %.1f ms", 214, 3.5);
 
-logger.Log("INFO",    "Initializing core subsystem components.");
-logger.Log("SUCCESS", "Database connection established smoothly.");
-logger.Log("WARN",    "High memory usage detected on node cluster.");
-logger.Log("ERROR",   "Failed to write to write-ahead log!");
+    logger_add_global_context(lg, "app", "demo", LOGGER_COLOUR_CYAN);
+    logger_add_context(lg, "ERROR", "code", 503, LOGGER_COLOUR_RED);
+    logger_log(lg, "ERROR", "Upstream failed");
+
+    int depth = 0;
+    LoggerScope scope = logger_begin_context(lg, "ERROR", "queue", &depth, NULL);
+    depth = 17;
+    logger_log(lg, "ERROR", "Queue is filling");
+    logger_scope_end(&scope);                   /* before depth goes away */
+
+    LoggerTask *task = logger_begin_main(lg, "INFO", "Deploying");
+    logger_task_log(task, "Fetching manifest");
+    LoggerTask *build = logger_task_begin(task, "Build");
+    logger_task_log(build, "Compiling");
+    logger_task_end(build);
+    logger_task_end(task);                      /* emits the tree and frees it */
+
+    logger_destroy(lg);
+    return 0;
+}
 ```
 
-### Project File
+### Compile
 
-```xml
-<Project Sdk="Microsoft.NET.Sdk">
-  <PropertyGroup>
-    <OutputType>Exe</OutputType>
-    <TargetFramework>net8.0</TargetFramework>
-    <Nullable>enable</Nullable>
-    <ImplicitUsings>enable</ImplicitUsings>
-  </PropertyGroup>
-</Project>
+```sh
+gcc -std=c11 -Wall -Wextra -Iinclude -o app main.c src/Logger.c -lpthread
+
+# MSVC (VS 2019 16.8+ for _Generic)
+cl /std:c11 /Iinclude main.c src\Logger.c
 ```
 
-### Source-Location Optimization
-
-The C# port no longer walks a `StackTrace` at runtime. `Log` now takes three compiler-injected parameters:
-
-```csharp
-public void Log(string formatName, string message,
-    [CallerFilePath] string filePath = "",
-    [CallerLineNumber] int lineNumber = 0,
-    [CallerMemberName] string memberName = "")
-```
-
-`CallerFilePath`, `CallerLineNumber` and `CallerMemberName` are resolved by the compiler at the call site and baked in as literal arguments, there is no `StackFrame` allocation, no PDB lookup, and no dependency on Debug vs Release build configuration. `%F`, `%L` and `%f` are effectively free at runtime in this port now, which also means they work identically on Linux and macOS builds of .NET, where PDB-based stack walking used to be less reliable.
-
-### Linux Support
-
-- `%T`, `%D` and `%ms` all go through `DateTimeOffset`, which is fully cross-platform and needs no OS branching.
-- `%Z` is the one place the C# port still branches on OS, via `OperatingSystem.IsWindows()`:
-  - On Windows, `TimeZoneInfo.Local.StandardName` / `DaylightName` return a long descriptive name (e.g. "AUS Eastern Standard Time"), so the port extracts just the capital letters to approximate an abbreviation.
-  - On Linux and macOS, `TimeZoneInfo.Local.StandardName` already returns the short IANA-style abbreviation directly, so it is written out as-is with no post-processing.
-
-### Thread Safety
-
-This port is intentionally lighter-weight than the C++ and Java ports, and the asymmetry is worth knowing about:
-
-- `AddFormat` is **not** locked at all. `Formats` and `FormatColours` are plain instance dictionaries (not static, each `Logger` has its own), and writes to them are unsynchronized. Register all your levels during startup, before any logging thread starts.
-- `Log` takes `lock (_outputLock)` only around the part that writes tokens to `_outputStream`. The `Formats.TryGetValue` lookup and colour lookup happen just before the lock is taken.
-- In practice this means: once `AddFormat` calls have finished and no more levels are being registered, concurrent `Log` calls are safe with respect to each other (output will not interleave), but a `Log` call racing with an `AddFormat` call is not protected.
+The header is also C++ safe (`extern "C"`), but the `_Generic` macros are only defined for C11 and later in C. From C++ or pre-C11 code, call the `*_v` functions with an explicit `logger_value_*()`.
 
 ### API Reference
 
-#### `void AddFormat(string name, string formatString, string levelColour)`
+#### Lifetime
 
-Register a named log level against this `Logger` instance's own dictionaries. Calling again with the same `name` replaces the entry and recalculates `_maxNameLength`. Not thread-safe, call during initialization.
+| Function | Description |
+|----------|-------------|
+| `Logger *logger_create(void)` | Create a logger writing to `stdout`. |
+| `void logger_destroy(Logger *lg)` | Free everything, including tasks that were never ended. Closes a file opened by `logger_set_file`. `NULL` is allowed. |
 
-#### `void AddFormat(string name, string formatString)`
+#### Configuration
 
-Overload that defaults `levelColour` to `Colour.WHITE`.
+| Function | Description |
+|----------|-------------|
+| `void logger_add_format(lg, name, format_string, level_colour)` | Register or replace a level. `level_colour` may be `NULL` (white). Strings are copied. |
+| `void logger_set_enable(lg, name, enabled)` | Enable or disable a level. |
+| `void logger_set_output_stream(lg, FILE *stream)` | Redirect to a `FILE *` you own. A file opened by `logger_set_file` is closed first. |
+| `bool logger_set_file(lg, path, append)` | Open `path` and log to it. Returns false and leaves the output unchanged on failure. |
+| `void logger_set_console(lg)` | Back to `stdout`, closing any file. |
+| `void logger_set_colour_enabled(lg, enabled)` | Toggle all ANSI output. |
+| `void logger_change_date_format(lg, type)` | `"au"` or `"us"`. Anything else is ignored. |
+| `void logger_flush(lg)` | Flush the sink. Output is already flushed per line. |
 
-#### `void Log(string formatName, string message)`
+#### Logging
 
-Emit a log line. `%F`, `%L`, `%f` are supplied via `CallerFilePath`/`CallerLineNumber`/`CallerMemberName`, resolved by the compiler, not at runtime. The output-writing portion is thread-safe.
+| Function / macro | Description |
+|------------------|-------------|
+| `logger_log(lg, format_name, message)` | Macro. Captures `__FILE__`, `__LINE__` and `__func__`. |
+| `logger_logf(lg, format_name, fmt, ...)` | Macro. printf-style. Checked by `-Wformat` on GCC and Clang. |
+| `logger_log_at(lg, format_name, message, file, line, func)` | The function behind the macro. Use it to forward your own call site. |
+| `logger_logf_at(lg, format_name, file, line, func, fmt, ...)` | Same, printf-style. |
 
-#### `void ChangeDateFormat(string format)`
+#### Contexts
 
-Accepts `"au"` (DD/MM/YYYY) or `"us"` (MM/DD/YYYY). Any other value is silently ignored.
+The macros below pick the value constructor from the argument type with `_Generic`. `colour` may be `NULL`.
 
-#### `void SetOutputStream(TextWriter stream)`
+| Macro | `_v` function (explicit `LoggerValue`) |
+|-------|-----------------------------------------|
+| `logger_add_context(lg, level, name, value, colour)` | `logger_add_context_v` |
+| `logger_add_context_once(lg, level, name, value, colour)` | `logger_add_context_once_v` |
+| `LoggerScope logger_begin_context(lg, level, name, value, colour)` | `logger_begin_context_v` |
+| `logger_add_global_context(lg, name, value, colour)` | `logger_add_global_context_v` |
+| `logger_add_global_context_once(lg, name, value, colour)` | `logger_add_global_context_once_v` |
+| `logger_task_add_context(task, name, value, colour)` | `logger_task_add_context_v` |
 
-Redirect output to any `TextWriter`. Throws `ArgumentNullException` if `stream` is null.
+Plain functions: `logger_remove_context(lg, level, name)`, `logger_remove_global_context(lg, name)`, `logger_scope_end(LoggerScope *)`.
 
-### Colour Constants
+`logger_scope_end` is idempotent and safe on a zeroed or already ended scope.
 
-```csharp
-Colour.RESET    // \x1B[0m
-Colour.BLACK    // \x1B[30m
-Colour.RED      // \x1B[31m
-Colour.GREEN    // \x1B[32m
-Colour.YELLOW   // \x1B[33m
-Colour.BLUE     // \x1B[34m
-Colour.MAGENTA  // \x1B[35m
-Colour.CYAN     // \x1B[36m
-Colour.WHITE    // \x1B[37m
-Colour.GREY     // \x1B[90m
+`LOGGER_VALUE(x)` accepts integer types, `float`/`double`, `char *` and `const char *` (copied), and `int *`, `long long *`, `unsigned *`, `double *` (read lazily). Plain `char` is not in the list; cast it to `int`. For anything else build a value yourself:
+
+```c
+LoggerValue logger_value_i64(long long);
+LoggerValue logger_value_u64(unsigned long long);
+LoggerValue logger_value_f64(double);
+LoggerValue logger_value_str(const char *);            /* copied */
+LoggerValue logger_value_ptr_int(const int *);         /* lazy */
+LoggerValue logger_value_ptr_i64(const long long *);
+LoggerValue logger_value_ptr_uint(const unsigned int *);
+LoggerValue logger_value_ptr_f64(const double *);
+LoggerValue logger_value_fn(LoggerRenderFn fn, void *user);  /* callback at log time */
 ```
 
-All constants are `public const string` on the `Colour` class in namespace `include`.
+A `LoggerRenderFn` is `void (*)(void *user, char *buf, size_t cap)`. Write at most `cap` bytes, NUL terminated.
+
+#### Tasks
+
+| Function | Description |
+|----------|-------------|
+| `LoggerTask *logger_begin_main(lg, format_name, message)` | Start a root task. |
+| `void logger_task_log(task, message)` | Add a line. |
+| `void logger_task_logf(task, fmt, ...)` | printf-style variant. |
+| `LoggerTask *logger_task_begin(parent, message)` | Start a sub-task. Returns `NULL` if the parent has ended. |
+| `logger_task_add_context(task, name, value, colour)` | Attach a context. Inherited by later sub-tasks. |
+| `logger_task_end(task)` | Macro. End the task. |
+
+Every task function accepts `NULL` and does nothing, so a failed `logger_task_begin` needs no check.
+
+#### Colour constants
+
+`LOGGER_COLOUR_RESET`, `BLACK`, `RED`, `GREEN`, `YELLOW`, `BLUE`, `MAGENTA`, `CYAN`, `WHITE`, `GREY`, all string literals.
+
+### Ownership rules
+
+- Every string you pass in is copied. You keep ownership of your own.
+- The logger owns every `LoggerTask`. After the root has ended the whole tree is freed, so **do not use any handle from that tree afterwards**, and do not end a task twice after its tree was freed.
+- Tasks that are never ended are never emitted, and are freed by `logger_destroy`.
+- Do not use a `LoggerScope` or task after `logger_destroy`.
+- A lazy pointer must stay valid until the context is removed.
+
+### Notes
+
+- **Locks:** two locks, `task_lock` (state, held while a line is built) and `output_lock` (the sink, held while the line is written). On Windows these are `CRITICAL_SECTION`s, on POSIX `pthread_mutex_t`.
+- **Callbacks must not call the logger.** On POSIX the mutex is not recursive, so doing so deadlocks.
+- **`%Z`:** from `strftime`. Short on glibc and macOS, possibly a long name on Windows.
+- **Out of memory:** allocation failure prints a message and aborts.
 
 ---
 
@@ -368,26 +533,39 @@ All constants are `public const string` on the `Colour` class in namespace `incl
 
 ### Setup
 
-Place both files under `src/include/`. Import them into any class that needs logging.
+Add both files to your project (the package is `include`). No dependencies.
 
 ```java
-import include.Logger;
 import include.Colour;
+import include.Logger;
 
-public class main {
+public class Demo {
     public static void main(String[] args) {
         Logger logger = new Logger();
 
-        String fmt = "%C[%N]%c%S %G[%D %T %Z]%c -> %M";
-        logger.addFormat("INFO",    fmt, Colour.CYAN);
-        logger.addFormat("SUCCESS", fmt, Colour.GREEN);
-        logger.addFormat("WARN",    fmt, Colour.YELLOW);
-        logger.addFormat("ERROR",   fmt, Colour.RED);
+        String fmt = "%C[%N]%c%S %G[%D %T %Z]%c %con -> %M";
+        logger.addFormat("INFO",  fmt, Colour.CYAN);
+        logger.addFormat("ERROR", fmt, Colour.RED);
 
-        logger.log("INFO",    "Initializing core subsystem components.");
-        logger.log("SUCCESS", "Database connection established smoothly.");
-        logger.log("WARN",    "High memory usage detected on node cluster.");
-        logger.log("ERROR",   "Failed to write to write-ahead log!");
+        logger.log("INFO", "Starting up");
+
+        logger.addGlobalContext("app", "demo", Colour.CYAN);
+        logger.addContext("ERROR", "code", 503, Colour.RED);
+        logger.log("ERROR", "Upstream failed");
+
+        java.util.concurrent.atomic.AtomicInteger depth = new java.util.concurrent.atomic.AtomicInteger();
+        try (Logger.Scope scope = logger.beginContext("ERROR", "queue", depth::get)) {   // lazy
+            depth.set(17);
+            logger.log("ERROR", "Queue is filling");                                      // [queue: 17]
+        }                                                                                 // removed here
+
+        try (Logger.Task task = logger.beginMain("INFO", "Deploying")) {
+            task.addContext("user", "david");
+            task.log("Fetching manifest");
+            Logger.Task build = task.begin("Build");
+            build.log("Compiling");
+            build.end();
+        }                                                                                 // emits the tree
     }
 }
 ```
@@ -395,91 +573,119 @@ public class main {
 ### Compile and Run
 
 ```sh
-# From the directory containing src/
-javac -d out src/include/Colour.java src/include/Logger.java src/main.java
+# From the java/ directory. The files are listed explicitly, so the folder
+# layout does not need to mirror the package.
+javac -d out src/Colour.java src/Logger.java main.java
 java -cp out main
 ```
 
-### Source-Location Optimization
-
-The Java port has moved from `Thread.currentThread().getStackTrace()` (which allocates and populates a full `StackTraceElement[]` for the entire call stack, every single log call) to `StackWalker`:
-
-```java
-StackWalker.StackFrame source = StackWalker.getInstance().walk(frames -> frames
-        .filter(frame -> !frame.getClassName().equals(Logger.class.getName()))
-        .findFirst()
-        .orElse(null));
-```
-
-`StackWalker` is lazy, it streams frames rather than materializing the whole stack up front, and stops as soon as `findFirst()` matches a frame outside `Logger` itself. This is both cheaper and more robust than the old fixed-index (`getStackTrace()[2]`) approach, since it does not break if internal call depth inside `Logger` ever changes.
-
-### Linux Support
-
-Java's `java.time` API (`ZonedDateTime`, `DateTimeFormatter`) is platform-independent by design, so unlike the C++ and C# ports, the Java port has no OS branching at all for `%T`, `%D`, `%ms`, or `%Z`. `%Z` uses `DateTimeFormatter.ofPattern("z", Locale.ROOT)`, which resolves the JVM's configured time zone abbreviation consistently across Linux, macOS, and Windows.
-
-### Thread Safety
-
-- `formats` and `formatColours` are now plain instance fields (`private final Map<...>`), not static, so separate `Logger` instances no longer share state or contend with each other.
-- `addFormat` synchronizes on `outputLock` while updating `formatColours`, `maxNameLength`, and `formats`.
-- `log` synchronizes on the same `outputLock` for the entire call, including the `formats.get(formatName)` lookup, the `StackWalker` resolution, and every `outputStream.print` call.
-
-Because both mutation (`addFormat`) and use (`log`) share one lock, this port is safe to call from multiple threads at any time, including registering new levels while other threads are actively logging, which is stricter than the C# port and matches the C++ port's guarantees.
+If your IDE or build tool expects the folder to match the package, put both files in `src/include/`.
 
 ### API Reference
 
-#### `void addFormat(String name, String formatString, CharSequence levelColour)`
+#### Logger
 
-Register a named log level. Thread-safe via `outputLock`. Calling again with the same `name` replaces the entry and recalculates `maxNameLength`.
+| Method | Description |
+|--------|-------------|
+| `void addFormat(String name, String formatString)` | Register with the default (white) colour. |
+| `void addFormat(String name, String formatString, CharSequence levelColour)` | Register or replace a level. A null colour means white. |
+| `void log(String formatName, String message)` | Emit a line. A null message is treated as empty. |
+| `void setEnable(String name, boolean enabled)` | Enable or disable a level. |
+| `void changeDateFormat(String type)` | `"au"` (default) or `"us"`. Anything else, including null, is ignored. |
+| `void setOutputStream(PrintWriter stream)` | Redirect to a writer you own. Throws `IllegalArgumentException` if null. |
+| `boolean setFile(String path, boolean append)` | Log to a file (UTF-8). Returns false and keeps the old output on failure. |
+| `void setConsole()` | Back to `System.out`, closing any file. |
+| `void setColourEnabled(boolean enabled)` | Toggle all ANSI output. |
+| `void flush()` | Flush the sink. Output is already flushed per line. |
 
-#### `void addFormat(String name, String formatString)`
+#### Contexts
 
-Overload that defaults `levelColour` to `Colour.WHITE`.
+Each of these has four overloads: `(..., Object value)`, `(..., Object value, CharSequence colour)`, and the same two with `Supplier<?>` for lazy values.
 
-#### `void log(String formatName, String message)`
+| Method | Description |
+|--------|-------------|
+| `addContext(formatName, name, value[, colour])` | Persistent. Replaces an existing name. |
+| `addContextOnce(formatName, name, value[, colour])` | One-shot for that level. |
+| `Scope beginContext(formatName, name, value[, colour])` | Scoped. Use try-with-resources. |
+| `removeContext(formatName, name)` | Remove a persistent context. |
+| `addGlobalContext(name, value[, colour])` | Global persistent. |
+| `addGlobalContextOnce(name, value[, colour])` | Global one-shot. |
+| `removeGlobalContext(name)` | Remove a global persistent context. |
 
-Emit a log line. Source location comes from `StackWalker`, filtered to the first frame outside `Logger`. Thread-safe.
+`Logger.Scope` is `AutoCloseable`. `close()` and `pop()` are idempotent and `close()` throws no checked exception.
 
-#### `void changeDateFormat(String type)`
+Passing a lambda or method reference selects the lazy `Supplier` overload automatically. A `Supplier` stored in an `Object` variable is also treated as lazy.
 
-Accepts `"au"` (DD/MM/YYYY) or `"us"` (MM/DD/YYYY). Uses `"au".equals(type)` null-safe comparison. Any other value is silently ignored.
+#### Tasks
 
-#### `void setOutputStream(PrintWriter stream)`
+| Method | Description |
+|--------|-------------|
+| `Logger.Task beginMain(String formatName, String message)` | Start a root task. |
+| `Task.log(String message)` | Add a line. |
+| `Task Task.begin(String message)` | Start a sub-task. Returns an inert task if this one has ended. |
+| `Task.addContext(name, value[, colour])` | Attach a context (same four overloads). Inherited by later sub-tasks. |
+| `Task.end()` | End the task. |
+| `Task.close()` | Same as `end()`, so a task works in try-with-resources. |
 
-Redirect output to any `PrintWriter`. Throws `IllegalArgumentException` if `stream` is null.
+#### Colour constants
 
-### Colour Constants
+`Colour.RESET`, `BLACK`, `RED`, `GREEN`, `YELLOW`, `BLUE`, `MAGENTA`, `CYAN`, `WHITE`, `GREY`, all `public static final String` (`"\033[...m"`).
 
-```java
-Colour.RESET    // \033[0m
-Colour.BLACK    // \033[30m
-Colour.RED      // \033[31m
-Colour.GREEN    // \033[32m
-Colour.YELLOW   // \033[33m
-Colour.BLUE     // \033[34m
-Colour.MAGENTA  // \033[35m
-Colour.CYAN     // \033[36m
-Colour.WHITE    // \033[37m
-Colour.GREY     // \033[90m
-```
+### Notes
 
-All constants are `public static final String` on the `Colour` class in package `include`.
+- **Source location:** uses `StackWalker`, filtered to the first frame outside `Logger` and its nested classes. It is lazy, and only runs when the level's format contains `%F`, `%L` or `%f`. It costs a stack walk per line for those formats, so leave them out of hot levels.
+- **Time:** `java.time` throughout, with no OS branching. `%Z` uses the pattern `z` with `Locale.ROOT`, so it gives the JVM zone's abbreviation (`AEDT`, `UTC`) on every OS.
+- **Console encoding:** the default console writer uses `System.out.charset()`. Task trees use box-drawing characters, so on Windows run with `-Dstdout.encoding=UTF-8` (Java 19+) or use a terminal with a UTF-8 code page.
+- **Suppliers must not call the logger.** They run under the logger's lock. Java monitors are re-entrant, so it will not deadlock, but it can corrupt the line being built.
+- **Garbage collected:** there is no handle lifetime to manage. Ending a task twice, or using one after the tree was emitted, is harmless.
+- **Locks:** `stateLock` and `outputLock`, same split as the other ports. The default sink is created when the `Logger` is constructed or `setConsole` is called, so a later `System.setOut` is not picked up until `setConsole`.
 
 ---
 
-## Cross-Port Comparison: Thread Safety and Platform Handling
+## C# Implementation
 
-| Aspect | C++ | C# | Java |
+The C# port (`Logger.cs` + `Colour.cs`, namespace `include`) is not part of the 3.0 source tree. It stays on the previous API: `AddFormat`, `Log`, `ChangeDateFormat` and `SetOutputStream`, with no contexts, tasks, `%con`, file output or enable toggles. Its behaviour notes from earlier releases still apply: `AddFormat` is not locked, so register all levels before starting threads.
+
+---
+
+## Cross-Port Comparison
+
+| Aspect | C++ | C | Java |
 |---|---|---|---|
-| **Level registration state** | Instance fields, guarded by `output_mutex` | Instance fields, unsynchronized | Instance fields, guarded by `outputLock` |
-| **Is registration thread-safe?** | Yes | No, do it before spawning threads | Yes |
-| **Is `log`/`Log` thread-safe?** | Yes, whole call locked | Partially, only the output-write section | Yes, whole call locked |
-| **Can you register while logging concurrently?** | Yes | No | Yes |
-| **Source-location mechanism** | `std::source_location::current()`, compiler default argument | `[CallerFilePath]`/`[CallerLineNumber]`/`[CallerMemberName]`, compiler-injected | `StackWalker`, lazy stream, stops at first external frame |
-| **Source-location runtime cost** | Effectively free | Effectively free | Cheap, but not free, still a stack walk |
-| **`%Z` resolution** | `std::put_time("%Z")`, native abbreviation on Linux | OS-branched: strip capitals on Windows, native abbreviation on Linux/macOS | `DateTimeFormatter` with `Locale.ROOT`, no OS branching needed |
-| **Linux-specific code path** | `localtime_r` vs `localtime_s` behind `_WIN32` | `OperatingSystem.IsWindows()` branch for `%Z` only | None needed, `java.time` is already portable |
+| **Files** | `Logger.hpp` + `Logger.cpp` | `Logger.h` + `Logger.c` | `Logger.java` + `Colour.java` |
+| **Standard** | C++20 | C11 | Java 21 |
+| **Locks** | `task_mutex` + `output_mutex` | `task_lock` + `output_lock` | `stateLock` + `outputLock` |
+| **Register while logging** | Yes | Yes | Yes |
+| **Source-location mechanism** | `std::source_location` default argument | `__FILE__`/`__LINE__`/`__func__` via macros | `StackWalker`, lazy, only when the format needs it |
+| **Source-location cost** | Free | Free | A stack walk per line |
+| **File printed for `%F`** | Path as compiled | Path as compiled | File name only |
+| **Plain context values** | Copied now | Copied now | Rendered now with `String.valueOf` |
+| **Lazy context values** | Pointer to a streamable type | Typed pointer or callback | `Supplier` |
+| **Scoped context** | `context` (RAII) | `LoggerScope` + `logger_scope_end` | `Logger.Scope` (try-with-resources) |
+| **Task end** | `end()` or destructor | `logger_task_end` | `end()` or `close()` |
+| **Never-ended task** | Emitted by its destructor | Never emitted, freed by `logger_destroy` | Ended by try-with-resources, otherwise never emitted |
+| **Handle lifetime** | RAII, must not outlive the `Logger` | Manual, tree freed when the root ends | Garbage collected |
+| **`%Z`** | `std::put_time`, long name on Windows | `strftime`, long name on Windows | `DateTimeFormatter`, same everywhere |
+| **Callbacks under lock** | Must not call the logger | Must not call the logger (deadlocks on POSIX) | Must not call the logger |
 
-If you need the strongest concurrency guarantees, the C++ and Java ports are equivalent and stricter than the C# port. If you are only ever registering levels once at startup before touching multiple threads, all three ports behave the same in practice.
+Output is byte-identical across the three ports for the same calls, apart from the `%F` difference above.
+
+---
+
+## Building the Examples
+
+Each port has an example (`main.cpp`, `main.c`, `main.java`) that prints the same scenario: the three preset styles, then global contexts, per-level contexts, and tasks.
+
+```sh
+# C++
+g++ -std=c++20 -ICPP/include -o demo_cpp CPP/main.cpp CPP/src/Logger.cpp -pthread && ./demo_cpp
+
+# C
+gcc -std=c11 -Ic/include -o demo_c c/main.c c/src/Logger.c -lpthread && ./demo_c
+
+# Java
+javac -d out java/src/Colour.java java/src/Logger.java java/main.java && java -cp out main
+```
 
 ---
 
